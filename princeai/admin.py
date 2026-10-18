@@ -21,7 +21,7 @@ class PrinceAISettingsForm(forms.ModelForm):
 
     class Meta:
         model = PrinceAISettings
-        fields = ['model_name']
+        fields = ['model_name', 'image_search_enabled']
 
 
 def check_key(key, model_name):
@@ -43,7 +43,7 @@ def check_key(key, model_name):
 @admin.register(PrinceAISettings)
 class PrinceAISettingsAdmin(admin.ModelAdmin):
     form = PrinceAISettingsForm
-    fields = ('key_status', 'new_api_key', 'remove_key', 'model_name', 'updated_at')
+    fields = ('key_status', 'new_api_key', 'remove_key', 'model_name', 'image_search_enabled', 'updated_at')
     readonly_fields = ('key_status', 'updated_at')
 
     @admin.display(description='Current key')

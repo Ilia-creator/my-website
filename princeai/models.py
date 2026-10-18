@@ -1,5 +1,6 @@
 import base64
 import hashlib
+import uuid
 
 from cryptography.fernet import Fernet, InvalidToken
 from django.conf import settings
@@ -45,6 +46,10 @@ class PrinceAISettings(models.Model):
         'Gemini model', max_length=100, default=DEFAULT_MODEL,
         help_text='For example gemini-3-flash-preview.',
     )
+    image_search_enabled = models.BooleanField(
+        'Image search', default=True,
+        help_text='PrinceAI can find free pictures on Wikimedia Commons for chats and presentations.',
+    )
     updated_at = models.DateTimeField('Last changed', auto_now=True)
 
     class Meta:
@@ -78,3 +83,38 @@ class PrinceAISettings(models.Model):
 
 def mask(key):
     return '••••' + key[-4:] if key else ''
+
+
+class Presentation(models.Model):
+    """Презентация, которую PrinceAI сделал для пользователя. Скачать её может только автор."""
+
+    KEEP_PER_USER = 50  # более старые удаляются, чтобы база не росла бесконечно
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    user = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.CASCADE, related_name='princeai_presentations')
+    title = models.CharField(max_length=120)
+    spec = models.JSONField(help_text='Slides as PrinceAI made them (title, theme, slides).')
+    file = models.BinaryField(help_text='The .pptx file.')
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ['-created_at']
+
+    def __str__(self):
+        return self.title
+
+    @classmethod
+    def remove_old(cls, user):
+        old = cls.objects.filter(user=user).values_list('pk', flat=True)[cls.KEEP_PER_USER:]
+        cls.objects.filter(pk__in=list(old)).delete()
+
+
+class PresentationImage(models.Model):
+    """Картинка слайда (JPEG) — для превью в чате; в файле .pptx она уже есть."""
+
+    presentation = models.ForeignKey(Presentation, on_delete=models.CASCADE, related_name='images')
+    slide = models.PositiveSmallIntegerField(help_text='Number of the content slide, starting from 1.')
+    data = models.BinaryField()
+
+    class Meta:
+        constraints = [models.UniqueConstraint(fields=['presentation', 'slide'], name='one_image_per_slide')]

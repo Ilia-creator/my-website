@@ -1,5 +1,9 @@
+import io
 import json
+from types import SimpleNamespace
 from unittest import mock
+
+from pptx import Presentation as PptxFile
 
 from django.contrib.admin.models import LogEntry
 from django.contrib.auth import get_user_model
@@ -11,7 +15,10 @@ from django.urls import reverse
 from django.contrib import admin
 from django.urls import include, path
 
-from .models import PrinceAISettings
+from PIL import Image
+
+from . import images, presentations
+from .models import Presentation, PresentationImage, PrinceAISettings
 from .views import GROUP_NAME, access_group
 
 # На сайте админка живёт на отдельном поддомене (mysite/admin_urls.py),
@@ -25,9 +32,32 @@ User = get_user_model()
 PASSWORD = 'Sup3r-secret-pass'
 
 
-class FakeChunk:
-    def __init__(self, text):
-        self.text = text
+def FakeChunk(text=None, call=None):
+    # Похоже на кусок ответа Gemini: candidates[0].content.parts[*]
+    part = SimpleNamespace(text=text, thought=False, function_call=call)
+    return SimpleNamespace(candidates=[SimpleNamespace(content=SimpleNamespace(parts=[part]))])
+
+
+def FakeCall(args, name='create_presentation'):
+    return SimpleNamespace(name=name, args=args)
+
+
+def read_events(response):
+    body = b''.join(response.streaming_content).decode()
+    return [json.loads(line) for line in body.splitlines() if line.strip()]
+
+
+def answer_text(response):
+    return ''.join(e['text'] for e in read_events(response) if e['type'] == 'text')
+
+
+DECK = {
+    'title': 'The Solar System', 'subtitle': 'For class 5', 'theme': 'ocean',
+    'slides': [
+        {'title': 'The Sun', 'bullets': ['A star', 'Very hot'], 'notes': 'Start with the Sun.'},
+        {'title': 'Planets', 'bullets': ['Eight planets', 'Earth is third']},
+    ],
+}
 
 
 @override_settings(ROOT_URLCONF='princeai.tests')
@@ -101,7 +131,7 @@ class PrinceAITests(TestCase):
                     {'role': 'user', 'text': 'Hi', 'images': ['data:image/png;base64,iVBORw0KGgo=']},
                 ],
             })
-            body = b''.join(response.streaming_content).decode()
+            body = answer_text(response)
         self.assertEqual(body, 'Hello, world')
         kwargs = fake.models.generate_content_stream.call_args.kwargs
         self.assertEqual(len(kwargs['contents']), 1)
@@ -111,7 +141,7 @@ class PrinceAITests(TestCase):
     def test_chat_without_key_explains_setup(self):
         self.client.force_login(self.member)
         response = self.post_json('princeai:api_chat', {'messages': [{'role': 'user', 'text': 'Hi'}]})
-        self.assertIn('Django admin', b''.join(response.streaming_content).decode())
+        self.assertIn('Django admin', answer_text(response))
 
     def test_chat_uses_key_and_model_from_admin(self):
         self.set_key('admin-key', 'gemini-test-model')
@@ -189,6 +219,76 @@ class PrinceAITests(TestCase):
         big = {'username': 'u' * 10, 'email': 'a@example.com', 'password': 'p' * 70_000}
         self.assertEqual(self.post_json('princeai:api_users', big).status_code, 413)
 
+    # ---------- Presentations ----------
+
+    def make_deck_with_fake_gemini(self, args=DECK):
+        self.set_key()
+        self.client.force_login(self.member)
+        fake = mock.Mock()
+        # 1-й запрос: модель вызывает create_presentation; 2-й: пишет короткий ответ
+        fake.models.generate_content_stream.side_effect = [
+            [FakeChunk(call=FakeCall(args))],
+            [FakeChunk('Here is your presentation!')],
+        ]
+        with mock.patch('princeai.views.gemini', return_value=fake):
+            events = read_events(self.post_json('princeai:api_chat', {
+                'messages': [{'role': 'user', 'text': 'Make slides about the Solar System'}],
+            }))
+        return events, fake
+
+    def test_chat_creates_presentation(self):
+        events, fake = self.make_deck_with_fake_gemini()
+        self.assertEqual([e['type'] for e in events], ['status', 'presentation', 'text'])
+        deck_event = events[1]
+        self.assertEqual(deck_event['title'], 'The Solar System')
+        self.assertEqual(deck_event['theme'], 'ocean')
+        self.assertEqual(len(deck_event['slides']), 2)
+
+        deck = Presentation.objects.get(pk=deck_event['id'])
+        self.assertEqual(deck.user, self.member)
+        self.assertEqual(len(PptxFile(io.BytesIO(bytes(deck.file))).slides), 3)  # титульный + 2
+
+        # Во втором запросе модель получает результат и уже не может вызывать функции
+        second = fake.models.generate_content_stream.call_args_list[1].kwargs
+        self.assertEqual(second['config'].tool_config.function_calling_config.mode.value, 'NONE')
+        result = second['contents'][-1].parts[0].function_response
+        self.assertEqual(result.response['status'], 'created')
+        self.assertEqual(result.response['slides'], 3)
+
+    def test_bad_presentation_data_is_reported_to_the_model(self):
+        events, fake = self.make_deck_with_fake_gemini({'title': 'Empty', 'slides': []})
+        self.assertNotIn('presentation', [e['type'] for e in events])
+        self.assertFalse(Presentation.objects.exists())
+        result = fake.models.generate_content_stream.call_args_list[1].kwargs['contents'][-1].parts[0].function_response
+        self.assertIn('no slides', result.response['error'])
+
+    def test_only_the_author_can_download(self):
+        events, _ = self.make_deck_with_fake_gemini()
+        url = events[1]['download_url']
+
+        response = self.client.get(url)
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response['Content-Type'],
+                         'application/vnd.openxmlformats-officedocument.presentationml.presentation')
+        self.assertIn('The_Solar_System.pptx', response['Content-Disposition'])
+        self.assertEqual(len(PptxFile(io.BytesIO(response.content)).slides), 3)
+
+        other = User.objects.create_user('other', 'other@example.com', PASSWORD, phone='')
+        other.groups.add(access_group())
+        self.client.force_login(other)
+        self.assertEqual(self.client.get(url).status_code, 404)
+        self.client.force_login(self.outsider)
+        self.assertEqual(self.client.get(url).status_code, 403)
+        self.client.logout()
+        self.assertEqual(self.client.get(url).status_code, 401)
+
+    def test_old_presentations_are_removed(self):
+        with mock.patch.object(Presentation, 'KEEP_PER_USER', 2):
+            for i in range(3):
+                Presentation.objects.create(user=self.member, title=f'Deck {i}', spec={}, file=b'x')
+                Presentation.remove_old(self.member)
+        self.assertEqual(sorted(Presentation.objects.values_list('title', flat=True)), ['Deck 1', 'Deck 2'])
+
     def test_admin_list_opens_the_single_settings_page(self):
         superuser = User.objects.create_superuser('root', 'root@example.com', PASSWORD, phone='')
         self.client.force_login(superuser)
@@ -261,3 +361,165 @@ class PrinceAITests(TestCase):
         client.force_login(self.admin)
         response = client.post(reverse('princeai:api_users'), '{}', content_type='application/json')
         self.assertEqual(response.status_code, 403)
+
+
+class PresentationSpecTests(TestCase):
+    def test_clean_spec_limits_and_defaults(self):
+        spec = presentations.clean_spec({
+            'title': '  Big   title ', 'theme': 'neon',
+            'slides': [{'title': f'S{i}', 'bullets': ['b'] * 20} for i in range(30)] + ['junk'],
+        })
+        self.assertEqual(spec['title'], 'Big title')
+        self.assertEqual(spec['theme'], presentations.DEFAULT_THEME)
+        self.assertEqual(len(spec['slides']), presentations.MAX_SLIDES)
+        self.assertEqual(len(spec['slides'][0]['bullets']), presentations.MAX_BULLETS)
+
+    def test_clean_spec_needs_slides(self):
+        with self.assertRaises(ValueError):
+            presentations.clean_spec({'title': 'x', 'slides': [{'title': '', 'bullets': []}]})
+
+    def test_every_theme_builds_a_valid_file(self):
+        for theme in presentations.THEMES:
+            with self.subTest(theme=theme):
+                data = presentations.build_pptx(presentations.clean_spec({**DECK, 'theme': theme}))
+                deck = PptxFile(io.BytesIO(data))
+                self.assertEqual(len(deck.slides), 3)
+                self.assertEqual(deck.slides[1].notes_slide.notes_text_frame.text, 'Start with the Sun.')
+
+    def test_filename_is_safe(self):
+        self.assertEqual(presentations.filename({'title': '../../etc/passwd'}), 'etcpasswd.pptx')
+        self.assertEqual(presentations.filename({'title': 'Солнечная система'}), 'Солнечная_система.pptx')
+
+
+def jpeg_bytes(width=40, height=30, fmt='JPEG'):
+    out = io.BytesIO()
+    Image.new('RGB', (width, height), (200, 80, 40)).save(out, fmt)
+    return out.getvalue()
+
+
+FOUND = {'title': 'Saturn', 'thumb': 'https://upload.wikimedia.org/saturn.jpg',
+         'page': 'https://commons.wikimedia.org/wiki/File:Saturn.jpg', 'author': 'NASA',
+         'license': 'Public domain', 'credit': 'Saturn — NASA, Public domain (Wikimedia Commons)'}
+
+
+@override_settings(ROOT_URLCONF='princeai.tests')
+class ImageTests(TestCase):
+    def setUp(self):
+        cache.clear()
+        images._cache.clear()
+        self.member = User.objects.create_user('member', 'member@example.com', PASSWORD, phone='')
+        self.member.groups.add(access_group())
+        s = PrinceAISettings.load()
+        s.set_api_key('test-key')
+        s.save()
+        self.client.force_login(self.member)
+
+    def post_json(self, data):
+        return self.client.post(reverse('princeai:api_chat'), json.dumps(data), content_type='application/json')
+
+    def chat_with_call(self, call):
+        fake = mock.Mock()
+        fake.models.generate_content_stream.side_effect = [[FakeChunk(call=call)], [FakeChunk('Done!')]]
+        with mock.patch('princeai.views.gemini', return_value=fake):
+            events = read_events(self.post_json({'messages': [{'role': 'user', 'text': 'Hi'}]}))
+        return events, fake
+
+    # ---------- Search ----------
+
+    def test_search_keeps_safe_wikimedia_pictures_only(self):
+        def page(i, title, thumb, mime='image/jpeg', categories=''):
+            return {'index': i, 'title': f'File:{title}.jpg', 'imageinfo': [{
+                'thumburl': thumb, 'mime': mime,
+                'descriptionurl': f'https://commons.wikimedia.org/wiki/File:{title}.jpg',
+                'extmetadata': {'Artist': {'value': '<a href="//x">NASA</a>'},
+                                'LicenseShortName': {'value': 'CC BY 4.0'},
+                                'Categories': {'value': categories}},
+            }]}
+        api = {'query': {'pages': {
+            '1': page(1, 'Saturn', 'https://upload.wikimedia.org/a.jpg'),
+            '2': page(2, 'Elsewhere', 'https://evil.example.com/b.jpg'),
+            '3': page(3, 'Animation', 'https://upload.wikimedia.org/c.gif', mime='image/gif'),
+            '4': page(4, 'Nude study', 'https://upload.wikimedia.org/d.jpg'),
+            '5': page(5, 'Statue', 'https://upload.wikimedia.org/e.jpg', categories='Nudity in art'),
+        }}}
+        with mock.patch('princeai.images.requests.get', return_value=mock.Mock(json=lambda: api)) as get:
+            found = images.search('Saturn', 6)
+        self.assertEqual([f['title'] for f in found], ['Saturn'])
+        self.assertEqual(found[0]['credit'], 'Saturn — NASA, CC BY 4.0 (Wikimedia Commons)')
+        self.assertIn('-nude', get.call_args.kwargs['params']['gsrsearch'])
+
+    def test_unsafe_query_is_not_sent(self):
+        with mock.patch('princeai.images.requests.get') as get:
+            self.assertEqual(images.search('naked people'), [])
+        get.assert_not_called()
+
+    # ---------- Download ----------
+
+    def fake_download(self, body):
+        response = mock.MagicMock()
+        response.__enter__.return_value = response
+        response.iter_content.return_value = [body]
+        return mock.patch('princeai.images.requests.get', return_value=response)
+
+    def test_download_only_from_wikimedia_and_converts_to_jpeg(self):
+        with self.assertRaises(images.ImageError):
+            images.download('https://example.com/a.png')
+        with self.assertRaises(images.ImageError):
+            images.download('http://upload.wikimedia.org/a.png')  # без https нельзя
+        with self.fake_download(jpeg_bytes(3000, 1500, 'PNG')):
+            data, width, height = images.download('https://upload.wikimedia.org/a.png')
+        self.assertTrue(data.startswith(b'\xff\xd8'))  # JPEG
+        self.assertEqual((width, height), (images.MAX_SIDE, images.MAX_SIDE // 2))
+
+    def test_download_rejects_non_images_and_huge_files(self):
+        with self.fake_download(b'<html>not an image</html>'), self.assertRaises(images.ImageError):
+            images.download('https://upload.wikimedia.org/a.jpg')
+        with self.fake_download(b'x' * (images.MAX_DOWNLOAD + 1)), self.assertRaises(images.ImageError):
+            images.download('https://upload.wikimedia.org/a.jpg')
+
+    # ---------- In the chat ----------
+
+    def test_search_images_shows_a_gallery(self):
+        with mock.patch('princeai.images.search', return_value=[FOUND]):
+            events, fake = self.chat_with_call(FakeCall({'query': 'Saturn'}, name='search_images'))
+        self.assertEqual([e['type'] for e in events], ['status', 'images', 'text'])
+        self.assertEqual(events[0]['label'], 'Searching for images')
+        self.assertEqual(events[1]['images'][0]['thumb'], FOUND['thumb'])
+        second = fake.models.generate_content_stream.call_args_list[1].kwargs
+        self.assertEqual(second['contents'][-1].parts[0].function_response.response['titles'], ['Saturn'])
+
+    def test_presentation_gets_pictures(self):
+        deck_args = {**DECK, 'slides': [{**DECK['slides'][0], 'image_query': 'Sun photo'}, DECK['slides'][1]]}
+        with mock.patch('princeai.images.find_image', return_value=(FOUND, jpeg_bytes(), 40, 30)) as find:
+            events, _ = self.chat_with_call(FakeCall(deck_args))
+        find.assert_called_once_with('Sun photo')
+        self.assertEqual(events[0]['label'], 'Creating presentation and finding pictures')
+        deck_event = events[1]
+        image = deck_event['slides'][0]['image']
+        self.assertEqual(image['credit'], FOUND['credit'])
+        self.assertNotIn('image', deck_event['slides'][1])
+
+        # Картинка есть в .pptx, а для превью она доступна только автору
+        deck = Presentation.objects.get(pk=deck_event['id'])
+        shapes = PptxFile(io.BytesIO(bytes(deck.file))).slides[1].shapes
+        self.assertEqual(len([s for s in shapes if s.shape_type == 13]), 1)  # 13 = picture
+        response = self.client.get(image['url'])
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response['Content-Type'], 'image/jpeg')
+        other = User.objects.create_user('other', 'other@example.com', PASSWORD, phone='')
+        other.groups.add(access_group())
+        self.client.force_login(other)
+        self.assertEqual(self.client.get(image['url']).status_code, 404)
+        self.assertEqual(PresentationImage.objects.count(), 1)
+
+    def test_admin_switch_turns_image_search_off(self):
+        PrinceAISettings.objects.filter(pk=1).update(image_search_enabled=False)
+        with mock.patch('princeai.images.search') as search:
+            events, fake = self.chat_with_call(FakeCall({'query': 'Saturn'}, name='search_images'))
+        search.assert_not_called()
+        self.assertNotIn('images', [e['type'] for e in events])
+        config = fake.models.generate_content_stream.call_args_list[0].kwargs['config']
+        declarations = config.tools[0].function_declarations
+        self.assertEqual([d.name for d in declarations], ['create_presentation'])
+        slide_schema = declarations[0].parameters_json_schema['properties']['slides']['items']['properties']
+        self.assertNotIn('image_query', slide_schema)

@@ -2,6 +2,7 @@ import base64
 import binascii
 import json
 import logging
+from concurrent.futures import ThreadPoolExecutor
 from functools import wraps
 
 from django.contrib.auth import get_user_model
@@ -12,11 +13,14 @@ from django.core.cache import cache
 from django.core.exceptions import ValidationError
 from django.core.validators import validate_email
 from django.db.models import Q
-from django.http import JsonResponse, StreamingHttpResponse
+from django.http import HttpResponse, JsonResponse, StreamingHttpResponse
 from django.shortcuts import get_object_or_404, render
+from django.urls import reverse
+from django.utils.http import content_disposition_header
 from django.views.decorators.http import require_GET, require_http_methods, require_POST
 
-from .models import PrinceAISettings
+from . import images, presentations
+from .models import Presentation, PresentationImage, PrinceAISettings
 from .prompt import SYSTEM_PROMPT
 
 logger = logging.getLogger(__name__)
@@ -195,37 +199,210 @@ def api_chat(request):
     ai_settings = PrinceAISettings.load()
     api_key, model_name = ai_settings.api_key(), ai_settings.model()
     if not api_key:
-        def not_configured():
-            yield ('⚠️ PrinceAI isn’t set up yet: add the Gemini API key in the Django admin '
-                   '(**PrinceAI settings**).')
-        return StreamingHttpResponse(not_configured(), content_type='text/plain; charset=utf-8')
+        return event_response([text_event(
+            '⚠️ PrinceAI isn’t set up yet: add the Gemini API key in the Django admin (**PrinceAI settings**).'
+        )])
 
     from google.genai import errors, types
-    config = types.GenerateContentConfig(
+    with_images = ai_settings.image_search_enabled
+    functions = [presentations.function(with_images)] + ([SEARCH_IMAGES] if with_images else [])
+    base = dict(
         system_instruction=SYSTEM_PROMPT,
         # 'fast' — быстрые ответы, 'thinking' — модель дольше думает над сложными задачами
         thinking_config=types.ThinkingConfig(thinking_level='high' if data.get('mode') == 'thinking' else 'low'),
         max_output_tokens=16384,
+        tools=[types.Tool(function_declarations=[types.FunctionDeclaration(**f) for f in functions])],
+        # Вызов функции обрабатываем сами (см. ниже), а не автоматически в SDK
+        automatic_function_calling=types.AutomaticFunctionCallingConfig(disable=True),
+    )
+    config = types.GenerateContentConfig(**base)
+    # После того как презентация готова, модель только пишет короткий ответ — без новых вызовов
+    reply_config = types.GenerateContentConfig(
+        **base, tool_config=types.ToolConfig(function_calling_config=types.FunctionCallingConfig(mode='NONE')),
     )
 
     def stream():
-        # Отдаём ответ по кусочкам, чтобы текст появлялся постепенно
+        history = list(contents)
         try:
-            for chunk in gemini(api_key).models.generate_content_stream(
-                model=model_name, contents=contents, config=config,
-            ):
-                if chunk.text:
-                    yield chunk.text
+            for step_config in (config, reply_config):
+                model_parts, calls = [], []
+                for chunk in gemini(api_key).models.generate_content_stream(
+                    model=model_name, contents=history, config=step_config,
+                ):
+                    for part in chunk_parts(chunk):
+                        model_parts.append(part)
+                        if part.function_call:
+                            calls.append(part.function_call)
+                        elif part.text and not part.thought:
+                            yield text_event(part.text)  # текст появляется постепенно
+                if not calls:
+                    break
+
+                # Модель вызвала функцию: выполняем её и сообщаем модели результат
+                results = []
+                for call in calls:
+                    yield {'type': 'status', 'label': status_label(call, with_images)}
+                    result, event = run_function(request.user, call, with_images)
+                    if event:
+                        yield event
+                    results.append(types.Part.from_function_response(name=call.name, response=result))
+                history += [types.Content(role='model', parts=model_parts), types.Content(role='user', parts=results)]
         except errors.APIError as e:
             logger.warning('Gemini API error %s: %s', e.code, e.message)
             if e.code == 429:
-                yield '\n\n⚠️ Too many requests right now. Please wait a minute and try again.'
+                yield text_event('\n\n⚠️ Too many requests right now. Please wait a minute and try again.')
             else:
-                yield '\n\n⚠️ Something went wrong. Please try again.'
+                yield text_event('\n\n⚠️ Something went wrong. Please try again.')
 
-    response = StreamingHttpResponse(stream(), content_type='text/plain; charset=utf-8')
+    return event_response(stream())
+
+
+def chunk_parts(chunk):
+    try:
+        return chunk.candidates[0].content.parts or []
+    except (AttributeError, IndexError, TypeError):
+        return []
+
+
+SEARCH_IMAGES = {
+    'name': 'search_images',
+    'description': (
+        'Finds free pictures on Wikimedia Commons and shows them to the user as a gallery in the chat. '
+        'Use it when the user asks to find, show or send pictures/photos of something.'
+    ),
+    'parameters_json_schema': {
+        'type': 'object',
+        'properties': {
+            'query': {'type': 'string', 'description': 'A short English search query, e.g. "red panda".'},
+        },
+        'required': ['query'],
+    },
+}
+GALLERY_SIZE = 6
+
+
+def status_label(call, with_images):
+    if call.name == 'search_images':
+        return 'Searching for images'
+    if with_images and any(isinstance(s, dict) and s.get('image_query') for s in (call.args or {}).get('slides') or []):
+        return 'Creating presentation and finding pictures'
+    return 'Creating presentation'
+
+
+def run_function(user, call, with_images=False):
+    """Выполняет функцию, которую вызвала модель. Возвращает (ответ для модели, событие для чата)."""
+    if call.name == presentations.NAME:
+        return make_presentation(user, dict(call.args or {}), with_images)
+    if call.name == 'search_images' and with_images:
+        return show_images(str((call.args or {}).get('query', '')))
+    return {'error': f'Unknown function {call.name}.'}, None
+
+
+def show_images(query):
+    try:
+        found = images.search(query, GALLERY_SIZE)
+    except images.ImageError as e:
+        return {'error': f'Image search failed: {e}.'}, None
+    if not found:
+        return {'found': 0, 'note': 'Nothing suitable was found. Tell the user and suggest another query.'}, None
+    event = {'type': 'images', 'query': query, 'images': [
+        {k: img[k] for k in ('title', 'thumb', 'page', 'credit')} for img in found
+    ]}
+    result = {
+        'found': len(found),
+        'titles': [img['title'] for img in found],
+        'note': 'The user already sees these pictures with their credits. Reply in 1-2 sentences.',
+    }
+    return result, event
+
+
+def find_slide_images(spec):
+    """Ищет картинки к слайдам параллельно. Возвращает {номер слайда: (байты, ширина, высота)}."""
+    wanted = {n: s['image_query'] for n, s in enumerate(spec['slides'], start=1) if s.get('image_query')}
+    found = {}
+    if not wanted:
+        return found
+    with ThreadPoolExecutor(max_workers=6) as pool:
+        for number, result in zip(wanted, pool.map(images.find_image, wanted.values())):
+            if result:
+                info, data, width, height = result
+                spec['slides'][number - 1]['image'] = {k: info[k] for k in ('credit', 'page')}
+                found[number] = (data, width, height)
+    return found
+
+
+def make_presentation(user, args, with_images):
+    try:
+        spec = presentations.clean_spec(args)
+        slide_images = find_slide_images(spec) if with_images else {}
+        file = presentations.build_pptx(spec, slide_images)
+    except ValueError as e:
+        return {'error': str(e)}, None
+    except Exception:
+        logger.exception('PrinceAI: could not build a presentation')
+        return {'error': 'The presentation could not be created.'}, None
+
+    deck = Presentation.objects.create(user=user, title=spec['title'], spec=spec, file=file)
+    PresentationImage.objects.bulk_create([
+        PresentationImage(presentation=deck, slide=number, data=data)
+        for number, (data, _, _) in slide_images.items()
+    ])
+    Presentation.remove_old(user)
+
+    for number, slide in enumerate(spec['slides'], start=1):
+        if 'image' in slide:
+            slide['image']['url'] = reverse('princeai:presentation_image', args=[deck.pk, number])
+    event = {
+        'type': 'presentation',
+        'id': str(deck.pk),
+        'download_url': reverse('princeai:presentation_download', args=[deck.pk]),
+        **spec,
+    }
+    result = {
+        'status': 'created',
+        'title': spec['title'],
+        'slides': len(spec['slides']) + 1,  # вместе с титульным
+        'pictures': len(slide_images),
+        'note': 'The user already sees the slides and a Download button. Reply in 1-2 sentences; '
+                'do not repeat the slide contents.',
+    }
+    return result, event
+
+
+def text_event(text):
+    return {'type': 'text', 'text': text}
+
+
+def event_response(events):
+    # По одному JSON-событию на строку: text — кусок ответа, status — что сейчас делается,
+    # presentation — готовая презентация
+    lines = (json.dumps(e, ensure_ascii=False) + '\n' for e in events)
+    response = StreamingHttpResponse(lines, content_type='application/x-ndjson; charset=utf-8')
     response['Cache-Control'] = 'no-cache'
     response['X-Accel-Buffering'] = 'no'  # чтобы nginx не копил ответ, а сразу отдавал по кусочкам
+    return response
+
+
+@api()
+@require_GET
+def presentation_download(request, deck_id):
+    deck = get_object_or_404(Presentation, pk=deck_id, user=request.user)  # только автор
+    response = HttpResponse(
+        bytes(deck.file),
+        content_type='application/vnd.openxmlformats-officedocument.presentationml.presentation',
+    )
+    response['Content-Disposition'] = content_disposition_header(True, presentations.filename(deck.spec))
+    response['X-Content-Type-Options'] = 'nosniff'
+    return response
+
+
+@api()
+@require_GET
+def presentation_image(request, deck_id, slide):
+    image = get_object_or_404(PresentationImage, presentation_id=deck_id, presentation__user=request.user, slide=slide)
+    response = HttpResponse(bytes(image.data), content_type='image/jpeg')
+    response['Cache-Control'] = 'private, max-age=86400'
+    response['X-Content-Type-Options'] = 'nosniff'
     return response
 
 

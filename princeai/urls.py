@@ -10,4 +10,6 @@ urlpatterns = [
     path('api/users/', views.api_users, name='api_users'),
     path('api/users/<int:user_id>/password/', views.api_user_password, name='api_user_password'),
     path('api/users/<int:user_id>/revoke/', views.api_user_revoke, name='api_user_revoke'),
+    path('api/presentations/<uuid:deck_id>/download/', views.presentation_download, name='presentation_download'),
+    path('api/presentations/<uuid:deck_id>/images/<int:slide>/', views.presentation_image, name='presentation_image'),
 ]
