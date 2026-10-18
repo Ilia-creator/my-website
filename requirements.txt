@@ -8,3 +8,5 @@ django-debug-toolbar>=4.0
 requests>=2.31
 aiogram>=3.0.0
 pyrogram>=2.0.0
+google-genai>=1.0
+cryptography>=42

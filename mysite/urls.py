@@ -5,6 +5,7 @@ from django.conf.urls.static import static
 urlpatterns = [
     path('', include('src.urls')),
     path('game/', include('game.urls')),
+    path('ai/', include('princeai.urls')),
     path('', include('crm.urls')),
     path('', include('telebot.urls')),
 ]
