@@ -21,12 +21,12 @@ class PriceCardImageInline(admin.TabularInline):
 
 class PriceCardAdmin(admin.ModelAdmin):
     inlines = [PriceCardImageInline]
-    list_display = ('pc_title', 'pc_value', 'get_image_preview', 'image_count')
+    list_display = ('pc_title', 'pc_value', 'pc_discount', 'get_image_preview', 'image_count')
     list_filter = ('pc_title',)
     search_fields = ('pc_title', 'pc_description')
     fieldsets = (
         ('Основная информация', {
-            'fields': ('pc_title', 'pc_description', 'pc_value')
+            'fields': ('pc_title', 'pc_description', 'pc_value', 'pc_discount')
         }),
         ('Основное изображение (для списка)', {
             'fields': ('pc_image', 'get_image_preview_large'),
