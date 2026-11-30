@@ -3,6 +3,7 @@ from django.contrib import admin, messages
 from django.shortcuts import redirect
 from django.urls import reverse
 
+from . import usage
 from .models import PrinceAISettings, mask
 
 
@@ -21,7 +22,7 @@ class PrinceAISettingsForm(forms.ModelForm):
 
     class Meta:
         model = PrinceAISettings
-        fields = ['model_name', 'image_search_enabled']
+        fields = ['model_name', 'image_search_enabled', 'daily_limit']
 
 
 def check_key(key, model_name):
@@ -43,8 +44,17 @@ def check_key(key, model_name):
 @admin.register(PrinceAISettings)
 class PrinceAISettingsAdmin(admin.ModelAdmin):
     form = PrinceAISettingsForm
-    fields = ('key_status', 'new_api_key', 'remove_key', 'model_name', 'image_search_enabled', 'updated_at')
-    readonly_fields = ('key_status', 'updated_at')
+    fields = ('key_status', 'new_api_key', 'remove_key', 'model_name', 'image_search_enabled',
+              'daily_limit', 'usage_today', 'updated_at')
+    readonly_fields = ('key_status', 'usage_today', 'updated_at')
+
+    @admin.display(description='Used today')
+    def usage_today(self, obj):
+        data = usage.summary(obj)
+        text = f'{data["used"]} of {data["limit"]} requests — {data["remaining"]} left'
+        if data['blocked_until']:
+            text += ' (Google says the limit is reached)'
+        return text + '. Counted by this site only.'
 
     @admin.display(description='Current key')
     def key_status(self, obj):

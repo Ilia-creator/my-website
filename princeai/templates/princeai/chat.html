@@ -206,6 +206,23 @@
   .pane select:focus, .create-form input:focus { border-color: var(--chip-on-text); }
   .btn-pill.danger-outline { color: var(--danger); border-color: var(--danger); background: none; }
   .pane[data-pane="accounts"] > .set-label:first-child { margin-top: 14px; }
+  /* Usage of the Gemini key (admins only) */
+  .usage { padding-top: 14px; }
+  .usage-big { font-size: 34px; font-weight: 650; letter-spacing: -.02em; line-height: 1.1; }
+  .usage-big small { font-size: 15px; font-weight: 500; color: var(--muted); letter-spacing: 0; }
+  .usage-bar { height: 10px; border-radius: 999px; background: var(--hover); overflow: hidden; margin: 12px 0 6px; }
+  .usage-bar > div { height: 100%; border-radius: 999px; background: #2ea043; transition: width .3s; }
+  .usage-bar.low > div { background: #d29922; }
+  .usage-bar.out > div { background: var(--danger); }
+  .usage-line { font-size: 13px; color: var(--muted); margin: 4px 0; }
+  .usage-alert { margin: 12px 0; padding: 10px 12px; border-radius: 12px; font-size: 14px; background: #fde2e1; color: #a32019; }
+  :root[data-theme="dark"] .usage-alert { background: #3d1614; color: #ff9a94; }
+  .usage-days { display: flex; align-items: flex-end; gap: 8px; height: 90px; margin: 18px 0 4px; }
+  .usage-day { flex: 1; display: flex; flex-direction: column; align-items: center; gap: 4px; height: 100%; justify-content: flex-end; }
+  .usage-day .col { width: 100%; max-width: 34px; border-radius: 6px 6px 2px 2px; background: var(--chip-on-text); opacity: .75; min-height: 2px; }
+  .usage-day.today .col { opacity: 1; }
+  .usage-day span { font-size: 11px; color: var(--faint); }
+  .usage-day b { font-size: 11px; font-weight: 600; color: var(--muted); }
   .create-form { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 12px; }
   .create-form > input { flex: 1 1 140px; min-width: 0; }
   .pw-wrap { flex: 1 1 180px; position: relative; display: flex; }
@@ -693,6 +710,7 @@
       <nav class="tabs">
         <button class="tab active" data-tab="general"><span class="ti" data-icon="gear"></span>General</button>
         <button class="tab admin-only" data-tab="accounts"><span class="ti" data-icon="users"></span>Accounts</button>
+        <button class="tab admin-only" data-tab="usage"><span class="ti" data-icon="gauge"></span>Usage</button>
       </nav>
 
       <section class="pane" data-pane="general">
@@ -719,6 +737,10 @@
           <div><div class="set-label">Log out on this device</div></div>
           <button class="btn-pill" id="settingsLogout">Log out</button>
         </div>
+      </section>
+
+      <section class="pane admin-only" data-pane="usage" hidden>
+        <div class="usage" id="usageBox"><div class="set-hint">Loading…</div></div>
       </section>
 
       <section class="pane admin-only" data-pane="accounts" hidden>
@@ -765,6 +787,7 @@
       chat: "{% url 'princeai:api_chat' %}",
       me: "{% url 'princeai:api_me' %}",
       users: "{% url 'princeai:api_users' %}",
+      usage: "{% url 'princeai:api_usage' %}",
       login: "{% url 'login' %}",
       logout: "{% url 'logout' %}",
       home: "{% url 'home' %}",
@@ -804,6 +827,7 @@ const I = {
   close: svg('<path d="M18 6 6 18"/><path d="m6 6 12 12"/>', 18),
   gear: svg('<path d="M12.22 2h-.44a2 2 0 0 0-2 2v.18a2 2 0 0 1-1 1.73l-.43.25a2 2 0 0 1-2 0l-.15-.08a2 2 0 0 0-2.73.73l-.22.38a2 2 0 0 0 .73 2.73l.15.1a2 2 0 0 1 1 1.72v.51a2 2 0 0 1-1 1.74l-.15.09a2 2 0 0 0-.73 2.73l.22.38a2 2 0 0 0 2.73.73l.15-.08a2 2 0 0 1 2 0l.43.25a2 2 0 0 1 1 1.73V20a2 2 0 0 0 2 2h.44a2 2 0 0 0 2-2v-.18a2 2 0 0 1 1-1.73l.43-.25a2 2 0 0 1 2 0l.15.08a2 2 0 0 0 2.73-.73l.22-.39a2 2 0 0 0-.73-2.73l-.15-.08a2 2 0 0 1-1-1.74v-.5a2 2 0 0 1 1-1.74l.15-.09a2 2 0 0 0 .73-2.73l-.22-.38a2 2 0 0 0-2.73-.73l-.15.08a2 2 0 0 1-2 0l-.43-.25a2 2 0 0 1-1-1.73V4a2 2 0 0 0-2-2z"/><circle cx="12" cy="12" r="3"/>', 16),
   users: svg('<path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M22 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/>', 16),
+  gauge: svg('<path d="m12 14 4-4"/><path d="M3.34 19a10 10 0 1 1 17.32 0"/>', 16),
   key: svg('<path d="M2.586 17.414A2 2 0 0 0 2 18.828V21a1 1 0 0 0 1 1h3a1 1 0 0 0 1-1v-1a1 1 0 0 1 1-1h1a1 1 0 0 0 1-1v-1a1 1 0 0 1 1-1h.172a2 2 0 0 0 1.414-.586l.814-.814a6.5 6.5 0 1 0-4-4z"/><circle cx="16.5" cy="7.5" r=".5" fill="currentColor"/>', 16),
 };
 
@@ -1068,12 +1092,14 @@ $('profileBtn').onclick = e => {
     <div class="menu-head"></div>
     <button class="menu-item" data-act="settings">${I.gear} Settings</button>
     <a class="menu-item" href="${URLS.home}">${I.home} Back to website</a>
-    ${me.role === 'admin' ? `<button class="menu-item" data-act="accounts">${I.users} Manage accounts</button>` : ''}
+    ${me.role === 'admin' ? `<button class="menu-item" data-act="accounts">${I.users} Manage accounts</button>
+    <button class="menu-item" data-act="usage">${I.gauge} Requests left</button>` : ''}
     <div class="menu-sep"></div>
     <button class="menu-item" data-act="logout">${I.logout} Log out</button>`;
   menu.querySelector('.menu-head').textContent = me.user;
   menu.querySelector('[data-act=settings]').onclick = () => { closeMenus(); openSettings('general'); };
   menu.querySelector('[data-act=accounts]')?.addEventListener('click', () => { closeMenus(); openSettings('accounts'); });
+  menu.querySelector('[data-act=usage]')?.addEventListener('click', () => { closeMenus(); openSettings('usage'); });
   menu.querySelector('[data-act=logout]').onclick = logout;
   showMenu(menu, e.currentTarget);
   // open upwards, above the profile button
@@ -1092,10 +1118,11 @@ function openSettings(tab) {
 }
 function closeSettings() { $('settingsBg').classList.remove('open'); }
 function showTab(tab) {
-  if (tab === 'accounts' && me.role !== 'admin') tab = 'general';
+  if ((tab === 'accounts' || tab === 'usage') && me.role !== 'admin') tab = 'general';
   document.querySelectorAll('.tab').forEach(t => t.classList.toggle('active', t.dataset.tab === tab));
   document.querySelectorAll('.pane').forEach(p => (p.hidden = p.dataset.pane !== tab));
   if (tab === 'accounts') loadUsers();
+  if (tab === 'usage') loadUsage();
 }
 document.querySelectorAll('.tab').forEach(t => {
   t.querySelector('.ti').innerHTML = I[t.querySelector('.ti').dataset.icon];
@@ -1120,6 +1147,64 @@ $('deleteAllBtn').onclick = () => {
     toast('All chats deleted');
   });
 };
+
+// ---------- Usage of the Gemini key (admin only) ----------
+function inTime(iso) {
+  const minutes = Math.max(0, Math.round((new Date(iso) - Date.now()) / 60000));
+  const h = Math.floor(minutes / 60), m = minutes % 60;
+  return h ? `${h} h ${m} min` : `${m} min`;
+}
+
+async function loadUsage() {
+  const box = $('usageBox');
+  let u;
+  try { u = await api('GET', URLS.usage); }
+  catch (err) { box.replaceChildren(el('div', 'form-msg error', err.message)); return; }
+
+  const blocked = !!u.blocked_until;
+  const share = u.limit ? u.remaining / u.limit : 0;
+  const resetTime = new Date(u.resets_at).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+  const nodes = [];
+
+  const big = el('div', 'usage-big', `${u.remaining} `);
+  big.append(el('small', '', `of ${u.limit} requests left today`));
+  nodes.push(el('div', 'set-label', `Gemini key · ${u.model}`), big);
+
+  const bar = el('div', 'usage-bar' + (blocked || !u.remaining ? ' out' : share < 0.25 ? ' low' : ''));
+  const fill = el('div');
+  fill.style.width = Math.round(Math.min(1, Math.max(0, share)) * 100) + '%';
+  bar.append(fill);
+  nodes.push(bar);
+
+  nodes.push(el('div', 'usage-line', `Used today: ${u.used} request${u.used === 1 ? '' : 's'} · ${u.tokens.toLocaleString()} tokens`));
+  nodes.push(el('div', 'usage-line', `Resets in ${inTime(u.resets_at)} (at ${resetTime} your time — midnight Pacific time)`));
+  if (blocked) {
+    nodes.push(el('div', 'usage-alert',
+      `Google says the limit is reached${u.limit_reported ? ` (${u.limit_reported} per day)` : ''}. ` +
+      `PrinceAI will work again in about ${inTime(u.blocked_until)}.`));
+  }
+
+  // Last 7 days
+  const days = el('div', 'usage-days');
+  const most = Math.max(u.limit, ...u.history.map(d => d.requests), 1);
+  u.history.forEach((d, i) => {
+    const day = el('div', 'usage-day' + (i === u.history.length - 1 ? ' today' : ''));
+    const col = el('div', 'col');
+    col.style.height = Math.round((d.requests / most) * 70) + 'px';
+    col.title = `${d.requests} requests`;
+    const label = i === u.history.length - 1 ? 'Today'
+      : new Date(d.day + 'T12:00:00').toLocaleDateString('en-US', { weekday: 'short' });
+    day.append(el('b', '', String(d.requests)), col, el('span', '', label));
+    days.append(day);
+  });
+  nodes.push(el('div', 'set-label', 'Last 7 days'), days);
+
+  nodes.push(el('div', 'set-hint',
+    'Google doesn’t report the remaining quota, so PrinceAI counts its own requests. ' +
+    'If this key is also used somewhere else (for example your Telegram bot), the real number can be lower. ' +
+    'Change the daily limit in Django admin → PrinceAI settings.'));
+  box.replaceChildren(...nodes);
+}
 
 // ---------- Accounts (admin only) ----------
 async function api(method, url, body) {

@@ -1,3 +1,4 @@
+import datetime
 import io
 import json
 from types import SimpleNamespace
@@ -17,8 +18,8 @@ from django.urls import include, path
 
 from PIL import Image
 
-from . import images, presentations
-from .models import Presentation, PresentationImage, PrinceAISettings
+from . import images, presentations, usage
+from .models import GeminiUsage, Presentation, PresentationImage, PrinceAISettings
 from .views import GROUP_NAME, access_group
 
 # На сайте админка живёт на отдельном поддомене (mysite/admin_urls.py),
@@ -162,7 +163,7 @@ class PrinceAITests(TestCase):
         self.client.force_login(superuser)
         url = reverse('admin:princeai_princeaisettings_change', args=[PrinceAISettings.load().pk])
         with mock.patch('princeai.admin.check_key', return_value=None):
-            return self.client.post(url, {'model_name': 'gemini-3-flash-preview', **data}, follow=True)
+            return self.client.post(url, {'model_name': 'gemini-3-flash-preview', 'daily_limit': '20', **data}, follow=True)
 
     def test_admin_sets_new_key_and_never_shows_it(self):
         response = self.admin_change({'new_api_key': 'AQ.secret-key-1234'})
@@ -523,3 +524,99 @@ class ImageTests(TestCase):
         self.assertEqual([d.name for d in declarations], ['create_presentation'])
         slide_schema = declarations[0].parameters_json_schema['properties']['slides']['items']['properties']
         self.assertNotIn('image_query', slide_schema)
+
+
+def quota_error(daily=True, retry='3600s', limit='20'):
+    from google.genai import errors
+    quota_id = 'GenerateRequestsPerDayPerProjectPerModel-FreeTier' if daily else 'GenerateRequestsPerMinute'
+    return errors.ClientError(429, {'error': {'code': 429, 'message': 'quota', 'status': 'RESOURCE_EXHAUSTED', 'details': [
+        {'@type': 'type.googleapis.com/google.rpc.QuotaFailure',
+         'violations': [{'quotaId': quota_id, 'quotaValue': limit}]},
+        {'@type': 'type.googleapis.com/google.rpc.RetryInfo', 'retryDelay': retry},
+    ]}})
+
+
+@override_settings(ROOT_URLCONF='princeai.tests')
+class UsageTests(TestCase):
+    def setUp(self):
+        cache.clear()
+        self.root = User.objects.create_superuser('root', 'root@example.com', PASSWORD, phone='')
+        self.member = User.objects.create_user('member', 'member@example.com', PASSWORD, phone='')
+        self.member.groups.add(access_group())
+        s = PrinceAISettings.load()
+        s.set_api_key('test-key')
+        s.save()
+
+    def chat(self, user, responses):
+        self.client.force_login(user)
+        fake = mock.Mock()
+        fake.models.generate_content_stream.side_effect = responses
+        with mock.patch('princeai.views.gemini', return_value=fake):
+            response = self.client.post(reverse('princeai:api_chat'), json.dumps(
+                {'messages': [{'role': 'user', 'text': 'Hi'}]}), content_type='application/json')
+            return answer_text(response)
+
+    def summary(self):
+        self.client.force_login(self.root)
+        return self.client.get(reverse('princeai:api_usage')).json()
+
+    def test_every_gemini_request_is_counted_with_tokens(self):
+        last = FakeChunk('Hello')
+        last.usage_metadata = SimpleNamespace(total_token_count=120)
+        self.chat(self.member, [[last]])
+        # Презентация: 2 запроса (вызов функции + короткий ответ)
+        self.chat(self.member, [[FakeChunk(call=FakeCall(DECK))], [FakeChunk('Here it is')]])
+        data = self.summary()
+        self.assertEqual(data['used'], 3)
+        self.assertEqual(data['remaining'], 17)
+        self.assertEqual(data['limit'], 20)
+        self.assertEqual(data['tokens'], 120)
+        self.assertEqual(data['history'][-1]['requests'], 3)
+        self.assertEqual(len(data['history']), 7)
+
+    def test_only_admins_see_usage(self):
+        self.client.force_login(self.member)
+        self.assertEqual(self.client.get(reverse('princeai:api_usage')).status_code, 403)
+        self.client.logout()
+        self.assertEqual(self.client.get(reverse('princeai:api_usage')).status_code, 401)
+
+    def test_daily_limit_from_google_is_remembered(self):
+        text = self.chat(self.member, [quota_error(daily=True, retry='7200s')])
+        self.assertIn('used up today', text)
+        self.assertIn('about 2 hours', text)
+        data = self.summary()
+        self.assertEqual(data['remaining'], 0)
+        self.assertEqual(data['limit_reported'], 20)
+        self.assertIsNotNone(data['blocked_until'])
+
+    def test_minute_limit_is_not_a_daily_block(self):
+        text = self.chat(self.member, [quota_error(daily=False, retry='30s')])
+        self.assertIn('wait a minute', text)
+        data = self.summary()
+        self.assertIsNone(data['limit_reported'])
+        self.assertEqual(data['remaining'], 19)
+
+    def test_day_changes_at_midnight_pacific(self):
+        before = datetime.datetime(2026, 10, 19, 6, 59, tzinfo=datetime.timezone.utc)  # 23:59 в Калифорнии
+        after = datetime.datetime(2026, 10, 19, 7, 1, tzinfo=datetime.timezone.utc)    # 00:01
+        with mock.patch('princeai.usage.timezone.now', return_value=before):
+            usage.count_request()
+            self.assertEqual(usage.today(), datetime.date(2026, 10, 18))
+        with mock.patch('princeai.usage.timezone.now', return_value=after):
+            usage.count_request()
+            usage.count_request()
+            self.assertEqual(usage.today(), datetime.date(2026, 10, 19))
+            self.assertEqual(usage.next_reset().astimezone(datetime.timezone.utc),
+                             datetime.datetime(2026, 10, 20, 7, 0, tzinfo=datetime.timezone.utc))
+        self.assertEqual(dict(GeminiUsage.objects.values_list('day', 'requests')),
+                         {datetime.date(2026, 10, 18): 1, datetime.date(2026, 10, 19): 2})
+
+    def test_admin_page_shows_usage_and_limit_can_be_changed(self):
+        usage.count_request()
+        self.client.force_login(self.root)
+        url = reverse('admin:princeai_princeaisettings_change', args=[1])
+        self.assertContains(self.client.get(url), '1 of 20 requests — 19 left')
+        with mock.patch('princeai.admin.check_key', return_value=None):
+            self.client.post(url, {'model_name': 'gemini-3-flash-preview', 'image_search_enabled': 'on',
+                                   'daily_limit': '250'})
+        self.assertEqual(self.summary()['remaining'], 249)

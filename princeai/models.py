@@ -50,6 +50,11 @@ class PrinceAISettings(models.Model):
         'Image search', default=True,
         help_text='PrinceAI can find free pictures on Wikimedia Commons for chats and presentations.',
     )
+    daily_limit = models.PositiveIntegerField(
+        'Requests per day', default=20,
+        help_text='How many Gemini requests your key allows per day. Free tier for gemini-3-flash: 20. '
+                  'Google resets it at midnight Pacific time. Used only to show what is left.',
+    )
     updated_at = models.DateTimeField('Last changed', auto_now=True)
 
     class Meta:
@@ -118,3 +123,20 @@ class PresentationImage(models.Model):
 
     class Meta:
         constraints = [models.UniqueConstraint(fields=['presentation', 'slide'], name='one_image_per_slide')]
+
+
+class GeminiUsage(models.Model):
+    """Сколько запросов к Gemini сайт сделал за день (день — по тихоокеанскому времени, как у Google)."""
+
+    day = models.DateField(unique=True)
+    requests = models.PositiveIntegerField(default=0)
+    tokens = models.PositiveBigIntegerField(default=0)
+    # Если Google ответил «лимит исчерпан»: сколько он разрешает и когда снова можно
+    limit_reported = models.PositiveIntegerField(null=True, blank=True)
+    blocked_until = models.DateTimeField(null=True, blank=True)
+
+    class Meta:
+        ordering = ['-day']
+
+    def __str__(self):
+        return f'{self.day}: {self.requests} requests'

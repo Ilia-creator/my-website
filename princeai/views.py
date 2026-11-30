@@ -16,10 +16,11 @@ from django.db.models import Q
 from django.http import HttpResponse, JsonResponse, StreamingHttpResponse
 from django.shortcuts import get_object_or_404, render
 from django.urls import reverse
+from django.utils import timezone
 from django.utils.http import content_disposition_header
 from django.views.decorators.http import require_GET, require_http_methods, require_POST
 
-from . import images, presentations
+from . import images, presentations, usage
 from .models import Presentation, PresentationImage, PrinceAISettings
 from .prompt import SYSTEM_PROMPT
 
@@ -226,15 +227,21 @@ def api_chat(request):
         try:
             for step_config in (config, reply_config):
                 model_parts, calls = [], []
+                usage.count_request()  # каждый запрос к Gemini тратит дневной лимит ключа
+                tokens = 0
                 for chunk in gemini(api_key).models.generate_content_stream(
                     model=model_name, contents=history, config=step_config,
                 ):
+                    meta = getattr(chunk, 'usage_metadata', None)
+                    if meta is not None and getattr(meta, 'total_token_count', None):
+                        tokens = meta.total_token_count  # в последнем куске — итог за запрос
                     for part in chunk_parts(chunk):
                         model_parts.append(part)
                         if part.function_call:
                             calls.append(part.function_call)
                         elif part.text and not part.thought:
                             yield text_event(part.text)  # текст появляется постепенно
+                usage.add_tokens(tokens)
                 if not calls:
                     break
 
@@ -250,7 +257,14 @@ def api_chat(request):
         except errors.APIError as e:
             logger.warning('Gemini API error %s: %s', e.code, e.message)
             if e.code == 429:
-                yield text_event('\n\n⚠️ Too many requests right now. Please wait a minute and try again.')
+                limit = usage.record_limit_error(e)
+                if limit['daily']:
+                    seconds = limit['retry_seconds'] or (usage.next_reset() - timezone.now()).total_seconds()
+                    hours = max(1, round(seconds / 3600))
+                    yield text_event('\n\n⚠️ PrinceAI has used up today’s free requests. '
+                                     f'It will work again in about {hours} hour{"s" if hours != 1 else ""}.')
+                else:
+                    yield text_event('\n\n⚠️ Too many requests right now. Please wait a minute and try again.')
             else:
                 yield text_event('\n\n⚠️ Something went wrong. Please try again.')
 
@@ -381,6 +395,13 @@ def event_response(events):
     response['Cache-Control'] = 'no-cache'
     response['X-Accel-Buffering'] = 'no'  # чтобы nginx не копил ответ, а сразу отдавал по кусочкам
     return response
+
+
+@api(manager_only=True)
+@require_GET
+def api_usage(request):
+    # Сколько запросов к Gemini осталось сегодня — видят только админы PrinceAI
+    return JsonResponse(usage.summary(PrinceAISettings.load()))
 
 
 @api()
