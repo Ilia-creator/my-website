@@ -18,7 +18,7 @@ from django.urls import include, path
 
 from PIL import Image
 
-from . import images, presentations, usage
+from . import images, openai_compat, presentations, usage
 from .models import GeminiUsage, Presentation, PresentationImage, PrinceAISettings
 from .views import GROUP_NAME, access_group
 
@@ -115,6 +115,7 @@ class PrinceAITests(TestCase):
 
     def set_key(self, key='test-key', model_name='gemini-3-flash-preview'):
         s = PrinceAISettings.load()
+        s.provider = 'gemini'  # эти тесты проверяют Gemini (стандартный провайдер теперь NVIDIA)
         s.set_api_key(key)
         s.model_name = model_name
         s.save()
@@ -163,7 +164,7 @@ class PrinceAITests(TestCase):
         self.client.force_login(superuser)
         url = reverse('admin:princeai_princeaisettings_change', args=[PrinceAISettings.load().pk])
         with mock.patch('princeai.admin.check_key', return_value=None):
-            return self.client.post(url, {'model_name': 'gemini-3-flash-preview', 'daily_limit': '20', **data}, follow=True)
+            return self.client.post(url, {'model_name': 'gemini-3-flash-preview', 'daily_limit': '20', 'provider': 'gemini', **data}, follow=True)
 
     def test_admin_sets_new_key_and_never_shows_it(self):
         response = self.admin_change({'new_api_key': 'AQ.secret-key-1234'})
@@ -176,7 +177,7 @@ class PrinceAITests(TestCase):
         # и в истории изменений админки ключа тоже нет
         history = ' '.join(LogEntry.objects.values_list('change_message', flat=True))
         self.assertNotIn('secret-key', history)
-        self.assertIn('Gemini API key', history)
+        self.assertIn('API key', history)
 
     def test_admin_empty_field_keeps_key_and_remove_clears_it(self):
         self.set_key('old-key-9999')
@@ -411,6 +412,7 @@ class ImageTests(TestCase):
         self.member = User.objects.create_user('member', 'member@example.com', PASSWORD, phone='')
         self.member.groups.add(access_group())
         s = PrinceAISettings.load()
+        s.provider = 'gemini'
         s.set_api_key('test-key')
         s.save()
         self.client.force_login(self.member)
@@ -544,6 +546,7 @@ class UsageTests(TestCase):
         self.member = User.objects.create_user('member', 'member@example.com', PASSWORD, phone='')
         self.member.groups.add(access_group())
         s = PrinceAISettings.load()
+        s.provider = 'gemini'
         s.set_api_key('test-key')
         s.save()
 
@@ -618,5 +621,347 @@ class UsageTests(TestCase):
         self.assertContains(self.client.get(url), '1 of 20 requests — 19 left')
         with mock.patch('princeai.admin.check_key', return_value=None):
             self.client.post(url, {'model_name': 'gemini-3-flash-preview', 'image_search_enabled': 'on',
-                                   'daily_limit': '250'})
+                                   'daily_limit': '250', 'provider': 'gemini'})
         self.assertEqual(self.summary()['remaining'], 249)
+
+
+def sse_response(lines, status=200, body=None, headers=None):
+    response = mock.MagicMock()
+    response.__enter__.return_value = response
+    response.status_code = status
+    response.iter_lines.return_value = lines
+    response.json.return_value = body or {}
+    response.headers = headers or {}
+    response.reason = 'Error'
+    return response
+
+
+def sse(obj):
+    return 'data: ' + json.dumps(obj)
+
+
+PNG = 'data:image/png;base64,iVBORw0KGgo='
+
+
+class OpenAICompatClientTests(TestCase):
+    def test_base_url_defaults_to_the_provider(self):
+        self.assertEqual(openai_compat.base_url_for('openrouter', ''), 'https://openrouter.ai/api/v1')
+        self.assertEqual(openai_compat.base_url_for('groq', ''), 'https://api.groq.com/openai/v1')
+        self.assertEqual(openai_compat.base_url_for('openrouter', 'https://openrouter.ai'), 'https://openrouter.ai/api/v1')
+        # Стандартный адрес другого сервиса не мешает при смене провайдера
+        self.assertEqual(openai_compat.base_url_for('groq', 'https://openrouter.ai/api/v1/'), 'https://api.groq.com/openai/v1')
+        self.assertEqual(openai_compat.base_url_for('groq', 'https://my-proxy.example/v1'), 'https://my-proxy.example/v1')
+
+    def test_history_becomes_openai_messages(self):
+        messages = openai_compat.to_messages('SYSTEM', [
+            {'role': 'model', 'text': 'dropped: history must start with the user'},
+            {'role': 'user', 'text': 'What is this?', 'images': [PNG, 'data:text/html;base64,PGI+']},
+            {'role': 'model', 'text': 'A picture.', 'images': [PNG]},
+            {'role': 'user', 'text': 'Thanks'},
+            {'role': 'user', 'text': 'And more'},
+        ], max_history=40, max_images=4)
+        self.assertEqual([m['role'] for m in messages], ['system', 'user', 'assistant', 'user'])
+        self.assertEqual([p['type'] for p in messages[1]['content']], ['image_url', 'text'])  # html отброшен
+        self.assertEqual(messages[2]['content'], 'A picture.')       # у ответа — просто текст
+        self.assertEqual(messages[3]['content'], 'Thanks\n\nAnd more')  # склеены, без картинок — строкой
+
+    def test_stream_gives_text_tool_calls_usage_and_limits(self):
+        lines = [
+            ': OPENROUTER PROCESSING', '',
+            sse({'choices': [{'delta': {'content': 'Let me '}}]}),
+            sse({'choices': [{'delta': {'content': 'build it.'}}]}),
+            sse({'choices': [{'delta': {'tool_calls': [{'index': 0, 'id': 'call_1', 'function': {
+                'name': 'create_presentation', 'arguments': '{"title": "Ca'}}]}}]}),
+            sse({'choices': [{'delta': {'tool_calls': [{'index': 0, 'function': {'arguments': 'ts", "slides": []}'}}]}}]}),
+            sse({'choices': [{'delta': {}, 'finish_reason': 'tool_calls'}], 'x_groq': {'usage': {'total_tokens': 321}}}),
+            'data: [DONE]',
+        ]
+        headers = {'x-ratelimit-limit-requests': '1000', 'x-ratelimit-remaining-requests': '998'}
+        with mock.patch('princeai.openai_compat.requests.post', return_value=sse_response(lines, headers=headers)) as post:
+            out = list(openai_compat.stream_chat('groq', '', 'gsk-test', 'openai/gpt-oss-120b', [{'role': 'user', 'content': 'x'}],
+                                                 tools=[{'type': 'function'}], tool_choice='auto', effort='high'))
+        self.assertEqual(out, [
+            ('limits', {'limit': 1000, 'remaining': 998}),
+            ('text', 'Let me '), ('text', 'build it.'), ('usage', 321),
+            ('tool_calls', [{'id': 'call_1', 'name': 'create_presentation', 'arguments': '{"title": "Cats", "slides": []}'}]),
+        ])
+        args, kwargs = post.call_args
+        self.assertEqual(args[0], 'https://api.groq.com/openai/v1/chat/completions')
+        self.assertEqual(kwargs['headers']['Authorization'], 'Bearer gsk-test')
+        self.assertEqual(kwargs['json']['reasoning_effort'], 'high')      # у Groq свой параметр «думания»
+        self.assertFalse(kwargs['json']['include_reasoning'])
+        self.assertEqual(kwargs['json']['stream_options'], {'include_usage': True})
+
+    def test_stream_is_read_as_utf8(self):
+        response = sse_response([sse({'choices': [{'delta': {'content': 'I’m PrinceAI — привет'}}]})])
+        with mock.patch('princeai.openai_compat.requests.post', return_value=response):
+            out = list(openai_compat.stream_chat('groq', '', 'k', 'm', [{'role': 'user', 'content': 'x'}]))
+        self.assertEqual(response.encoding, 'utf-8')  # Groq не присылает charset — задаём сами
+        self.assertEqual(out, [('text', 'I’m PrinceAI — привет')])
+
+    def test_openrouter_uses_its_reasoning_format(self):
+        with mock.patch('princeai.openai_compat.requests.post', return_value=sse_response(['data: [DONE]'])) as post:
+            list(openai_compat.stream_chat('openrouter', '', 'k', 'm', [{'role': 'user', 'content': 'x'}], effort='low'))
+        body = post.call_args.kwargs['json']
+        self.assertEqual(body['reasoning'], {'effort': 'low', 'exclude': True})
+        self.assertNotIn('reasoning_effort', body)
+
+    def test_retries_without_reasoning_and_without_pictures(self):
+        refused = [sse_response([], status=400, body={'error': {'message': 'reasoning_effort is not supported'}}),
+                   sse_response([], status=400, body={'error': {'message': 'messages[0].content must be a string'}}),
+                   sse_response([sse({'choices': [{'delta': {'content': 'I cannot see pictures.'}}]})])]
+        messages = [{'role': 'user', 'content': [{'type': 'image_url', 'image_url': {'url': PNG}},
+                                                 {'type': 'text', 'text': 'What is this?'}]}]
+        with mock.patch('princeai.openai_compat.requests.post', side_effect=refused) as post:
+            out = list(openai_compat.stream_chat('groq', '', 'k', 'm', messages, effort='low'))
+        self.assertEqual(out, [('text', 'I cannot see pictures.')])
+        bodies = [c.kwargs['json'] for c in post.call_args_list]
+        self.assertIn('reasoning_effort', bodies[0])
+        self.assertNotIn('reasoning_effort', bodies[1])
+        last = bodies[2]['messages'][0]['content']
+        self.assertIsInstance(last, str)
+        self.assertIn('cannot see pictures', last)
+
+    def test_errors_before_and_during_the_stream(self):
+        bad_key = sse_response([], status=401, body={'error': {'message': 'Invalid API Key'}})
+        with mock.patch('princeai.openai_compat.requests.post', return_value=bad_key):
+            with self.assertRaises(openai_compat.ApiError) as error:
+                list(openai_compat.stream_chat('groq', '', 'k', 'm', []))
+        self.assertEqual(error.exception.status, 401)
+        limited = sse_response([], status=429, body={'error': {'message': 'Rate limit'}}, headers={'retry-after': '30'})
+        with mock.patch('princeai.openai_compat.requests.post', return_value=limited):
+            with self.assertRaises(openai_compat.ApiError) as error:
+                list(openai_compat.stream_chat('groq', '', 'k', 'm', []))
+        self.assertIsNotNone(error.exception.reset_at)
+        broken = sse_response([sse({'choices': [{'delta': {'content': 'Hi'}}]}),
+                               sse({'error': {'code': 502, 'message': 'Provider disconnected'}})])
+        with mock.patch('princeai.openai_compat.requests.post', return_value=broken):
+            with self.assertRaises(openai_compat.ApiError) as error:
+                list(openai_compat.stream_chat('openrouter', '', 'k', 'm', []))
+        self.assertEqual(error.exception.status, 502)
+
+    def test_check_groq_key_and_model(self):
+        models = sse_response([], body={'data': [{'id': 'openai/gpt-oss-120b'}]})
+        with mock.patch('princeai.openai_compat.requests.get', return_value=models) as get:
+            self.assertEqual(openai_compat.check('groq', '', 'gsk-k', 'openai/gpt-oss-120b'), (None, [], ''))
+            self.assertIn('not found', openai_compat.check('groq', '', 'gsk-k', 'nope')[0])
+        self.assertEqual(get.call_args.args[0], 'https://api.groq.com/openai/v1/models')
+        self.assertEqual(get.call_args.kwargs['headers']['Authorization'], 'Bearer gsk-k')
+        with mock.patch('princeai.openai_compat.requests.get', return_value=sse_response([], status=401)):
+            self.assertEqual(openai_compat.check('groq', '', 'bad', 'm')[0], 'Groq rejected the key')
+
+
+@override_settings(ROOT_URLCONF='princeai.tests')
+class OpenAICompatChatTests(TestCase):
+    def setUp(self):
+        cache.clear()
+        openai_compat._key_cache.clear()
+        self.root = User.objects.create_superuser('root', 'root@example.com', PASSWORD, phone='')
+        self.member = User.objects.create_user('member', 'member@example.com', PASSWORD, phone='')
+        self.member.groups.add(access_group())
+        self.use('groq', 'openai/gpt-oss-120b', 'gsk-test')
+
+    def use(self, provider, model, key):
+        s = PrinceAISettings.load()
+        s.provider, s.model_name = provider, model
+        s.set_api_key(key)
+        s.save()
+
+    def chat(self, rounds):
+        self.client.force_login(self.member)
+        calls = []
+
+        def fake_stream(*args):
+            calls.append(args)
+            yield from rounds.pop(0)
+        with mock.patch('princeai.openai_compat.stream_chat', side_effect=fake_stream):
+            response = self.client.post(reverse('princeai:api_chat'), json.dumps(
+                {'messages': [{'role': 'user', 'text': 'Make slides about the Solar System'}]}),
+                content_type='application/json')
+            return read_events(response), calls
+
+    def test_simple_answer_with_groq(self):
+        events, calls = self.chat([[('limits', {'limit': 1000, 'remaining': 997}), ('text', 'Hello'), ('usage', 50)]])
+        self.assertEqual(events, [{'type': 'text', 'text': 'Hello'}])
+        provider, base_url, key, model, messages, tools, tool_choice, effort = calls[0]
+        self.assertEqual((provider, key, model, tool_choice, effort), ('groq', 'gsk-test', 'openai/gpt-oss-120b', 'auto', 'low'))
+        self.assertEqual(messages[0]['role'], 'system')
+        self.assertIn('create_presentation', [t['function']['name'] for t in tools])
+        row = GeminiUsage.objects.get()
+        self.assertEqual((row.tokens, row.limit_reported, row.remaining_reported), (50, 1000, 997))
+
+    def test_presentation_through_openrouter(self):
+        self.use('openrouter', 'nvidia/nemotron-3.5-super-vl:free', 'sk-or-v1-test')
+        call = {'id': 'call_9', 'name': 'create_presentation', 'arguments': json.dumps(DECK)}
+        events, calls = self.chat([[('tool_calls', [call])], [('text', 'Here it is!')]])
+        self.assertEqual([e['type'] for e in events], ['status', 'presentation', 'text'])
+        self.assertTrue(Presentation.objects.filter(user=self.member, title='The Solar System').exists())
+        messages, tool_choice = calls[1][4], calls[1][6]
+        self.assertEqual(tool_choice, 'none')  # второй запрос — только короткий ответ
+        self.assertEqual(messages[-2]['tool_calls'][0]['id'], 'call_9')
+        self.assertEqual(messages[-1]['role'], 'tool')
+        self.assertEqual(json.loads(messages[-1]['content'])['status'], 'created')
+        self.assertEqual(GeminiUsage.objects.get().requests, 2)
+
+    def test_errors_are_explained(self):
+        def failing(status):
+            def stream(*args):
+                raise openai_compat.ApiError(status, 'nope')
+                yield  # noqa: делает функцию генератором
+            return stream
+        for status, text in ((401, 'rejected the API key'), (402, 'no credits'), (429, 'request limit')):
+            with self.subTest(status=status), mock.patch('princeai.openai_compat.stream_chat', side_effect=failing(status)):
+                self.client.force_login(self.member)
+                response = self.client.post(reverse('princeai:api_chat'), json.dumps(
+                    {'messages': [{'role': 'user', 'text': 'Hi'}]}), content_type='application/json')
+                self.assertIn(text, answer_text(response))
+        self.assertIsNotNone(GeminiUsage.objects.get().blocked_until)
+
+    def summary(self):
+        self.client.force_login(self.root)
+        return self.client.get(reverse('princeai:api_usage')).json()
+
+    def test_usage_from_groq_headers(self):
+        data = self.summary()
+        self.assertEqual((data['source'], data['remaining']), ('site', 1000))
+        self.assertIn('first message', data['note'])
+        usage.record_reported(1000, 940)
+        data = self.summary()
+        self.assertEqual((data['source'], data['provider'], data['used'], data['remaining']), ('service', 'Groq', 60, 940))
+        self.assertIsNone(data['resets_at'])
+
+    def test_usage_from_openrouter(self):
+        self.use('openrouter', 'm', 'sk-or-v1-test')
+        info = {'free_model_daily_requests': {'used': 7, 'limit': 50, 'remaining': 43}}
+        with mock.patch('princeai.openai_compat.key_info', return_value=info):
+            data = self.summary()
+        self.assertEqual((data['source'], data['used'], data['limit'], data['remaining']), ('service', 7, 50, 43))
+        self.assertTrue(data['resets_at'].endswith('+00:00'))  # сброс в полночь UTC
+
+    def test_admin_switches_to_groq(self):
+        self.client.force_login(self.root)
+        url = reverse('admin:princeai_princeaisettings_change', args=[1])
+        form = {'provider': 'groq', 'base_url': '', 'daily_limit': '20',
+                'model_name': 'openai/gpt-oss-120b', 'image_search_enabled': 'on'}
+        with mock.patch('princeai.openai_compat.check', return_value=(None, [], '')) as check:
+            response = self.client.post(url, {**form, 'new_api_key': 'gsk_new-key-1234'}, follow=True)
+        check.assert_called_once_with('groq', '', 'gsk_new-key-1234', 'openai/gpt-oss-120b')
+        self.assertContains(response, 'Groq key ••••1234 works with openai/gpt-oss-120b')
+        self.assertNotContains(response, 'gsk_new-key')
+        # Стандартный адрес сохраняется пустым, чужой http — нельзя
+        with mock.patch('princeai.openai_compat.check', return_value=(None, [], '')):
+            self.client.post(url, {**form, 'base_url': 'https://api.groq.com/openai/v1/'})
+        self.assertEqual(PrinceAISettings.load().base_url, '')
+        response = self.client.post(url, {**form, 'base_url': 'http://evil.example.com'})
+        self.assertContains(response, 'Use an https:// address')
+
+
+@override_settings(ROOT_URLCONF='princeai.tests')
+class LocalAITests(TestCase):
+    def setUp(self):
+        cache.clear()
+        self.root = User.objects.create_superuser('root', 'root@example.com', PASSWORD, phone='')
+        self.member = User.objects.create_user('member', 'member@example.com', PASSWORD, phone='')
+        self.member.groups.add(access_group())
+        s = PrinceAISettings.load()
+        s.provider, s.base_url, s.model_name = 'local', '', 'qwen2.5-coder-7b-instruct'
+        s.set_api_key('')
+        s.save()
+
+    def chat(self, stream):
+        self.client.force_login(self.member)
+        with mock.patch('princeai.openai_compat.stream_chat', side_effect=stream) as fake:
+            response = self.client.post(reverse('princeai:api_chat'), json.dumps(
+                {'messages': [{'role': 'user', 'text': 'Make a presentation about cats'}]}), content_type='application/json')
+            return answer_text(response), fake
+
+    def test_local_model_needs_no_key_and_gets_no_functions(self):
+        def stream(*args):
+            yield 'text', 'Slide 1: Cats'
+        text, fake = self.chat(stream)
+        self.assertEqual(text, 'Slide 1: Cats')
+        provider, base_url, key, model, messages, tools, tool_choice, effort = fake.call_args.args
+        self.assertEqual((provider, key, model), ('local', '', 'qwen2.5-coder-7b-instruct'))
+        self.assertEqual(tools, [])  # презентации и картинки выключены
+        self.assertIn('write the slides as text', messages[0]['content'])
+        self.assertEqual(fake.call_count, 1)
+
+    def test_server_not_running_is_explained(self):
+        def stream(*args):
+            raise openai_compat.ApiError(0, 'could not reach the AI service (ConnectionError)')
+            yield  # noqa: делает функцию генератором
+        text, _ = self.chat(stream)
+        self.assertIn('local AI server is not running', text)
+
+    def test_request_goes_to_lm_studio_without_key(self):
+        with mock.patch('princeai.openai_compat.requests.post', return_value=sse_response(['data: [DONE]'])) as post:
+            list(openai_compat.stream_chat('local', '', '', 'qwen2.5-coder-7b-instruct',
+                                           [{'role': 'user', 'content': 'hi'}], effort='high'))
+        args, kwargs = post.call_args
+        self.assertEqual(args[0], 'http://127.0.0.1:1234/v1/chat/completions')
+        self.assertNotIn('Authorization', kwargs['headers'])
+        self.assertNotIn('reasoning', kwargs['json'])
+        self.assertNotIn('reasoning_effort', kwargs['json'])
+
+    def test_usage_has_no_limit(self):
+        self.client.force_login(self.root)
+        data = self.client.get(reverse('princeai:api_usage')).json()
+        self.assertEqual(data['source'], 'unlimited')
+
+    def admin_save(self, base_url, **extra):
+        self.client.force_login(self.root)
+        url = reverse('admin:princeai_princeaisettings_change', args=[1])
+        form = {'provider': 'local', 'base_url': base_url, 'daily_limit': '20',
+                'model_name': 'qwen2.5-coder-7b-instruct', 'image_search_enabled': 'on', **extra}
+        return self.client.post(url, form, follow=True)
+
+    def test_admin_allows_http_only_on_this_computer(self):
+        models = sse_response([], body={'data': [{'id': 'qwen2.5-coder-7b-instruct'}]})
+        with mock.patch('princeai.openai_compat.requests.get', return_value=models) as get:
+            response = self.admin_save('http://127.0.0.1:1234/v1/')
+        self.assertContains(response, 'Local AI at http://127.0.0.1:1234/v1 works with qwen2.5-coder-7b-instruct')
+        self.assertEqual(PrinceAISettings.load().base_url, '')  # стандартный адрес LM Studio хранится пустым
+        self.assertEqual(get.call_args.args[0], 'http://127.0.0.1:1234/v1/models')
+
+        with mock.patch('princeai.openai_compat.requests.get', return_value=models):
+            self.admin_save('http://localhost:11434/v1')  # Ollama — свой адрес сохраняется
+        self.assertEqual(PrinceAISettings.load().base_url, 'http://localhost:11434/v1')
+
+        response = self.admin_save('http://192.168.1.20:1234/v1')
+        self.assertContains(response, 'http:// is allowed only for this computer')
+
+    def test_admin_says_when_server_is_off(self):
+        with mock.patch('princeai.openai_compat.requests.get', side_effect=openai_compat.requests.ConnectionError()):
+            response = self.admin_save('')
+        self.assertContains(response, 'local AI server is not running')
+
+
+class NvidiaTests(TestCase):
+    def body_for(self, effort):
+        with mock.patch('princeai.openai_compat.requests.post', return_value=sse_response(['data: [DONE]'])) as post:
+            list(openai_compat.stream_chat('nvidia', '', 'nvapi-test', 'nvidia/nemotron-3.5-super-vl-120b-a12b',
+                                           [{'role': 'user', 'content': 'hi'}], effort=effort))
+        args, kwargs = post.call_args
+        self.assertEqual(args[0], 'https://integrate.api.nvidia.com/v1/chat/completions')
+        self.assertEqual(kwargs['headers']['Authorization'], 'Bearer nvapi-test')
+        return kwargs['json']
+
+    def test_thinking_mode_turns_on_nemotron_thinking(self):
+        self.assertEqual(self.body_for('high')['chat_template_kwargs'], {'enable_thinking': True})
+        self.assertEqual(self.body_for('low')['chat_template_kwargs'], {'enable_thinking': False})
+
+    def test_thoughts_do_not_reach_the_chat(self):
+        lines = ['data: ' + json.dumps({'choices': [{'delta': {'reasoning_content': 'secret thoughts'}}]}),
+                 'data: ' + json.dumps({'choices': [{'delta': {'content': 'Hello'}}]}),
+                 'data: [DONE]']
+        with mock.patch('princeai.openai_compat.requests.post', return_value=sse_response(lines)):
+            events = list(openai_compat.stream_chat('nvidia', '', 'k', 'm', [{'role': 'user', 'content': 'hi'}]))
+        self.assertEqual(events, [('text', 'Hello')])
+
+
+class DefaultProviderTests(TestCase):
+    def test_nvidia_is_the_standard_provider(self):
+        s = PrinceAISettings.load()
+        self.assertEqual((s.provider, s.model()), ('nvidia', 'nvidia/nemotron-3.5-super-vl-120b-a12b'))
+        s.provider, s.model_name = 'groq', ''
+        self.assertEqual(s.model(), 'openai/gpt-oss-120b')  # пустое поле — стандартная модель провайдера

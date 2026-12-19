@@ -78,15 +78,67 @@ def record_limit_error(error):
     return info
 
 
+def record_blocked(until):
+    """Сервис ответил «лимит исчерпан» (OpenRouter, Groq): запоминаем, когда снова можно."""
+    row = _today_row()
+    row.blocked_until = until or (timezone.now() + datetime.timedelta(minutes=1))
+    row.save(update_fields=['blocked_until'])
+
+
+def record_reported(limit, remaining):
+    """Groq присылает в каждом ответе дневной лимит запросов и сколько осталось."""
+    row = _today_row()
+    GeminiUsage.objects.filter(pk=row.pk).update(limit_reported=limit, remaining_reported=remaining)
+
+
+def next_utc_midnight():
+    tomorrow = timezone.now().astimezone(datetime.timezone.utc).date() + datetime.timedelta(days=1)
+    return datetime.datetime.combine(tomorrow, datetime.time(), tzinfo=datetime.timezone.utc)
+
+
 def summary(ai_settings):
     """Данные для вкладки Usage (только для админов)."""
+    from . import openai_compat
+    from .models import PROVIDER_GROQ, PROVIDER_LOCAL, PROVIDER_NVIDIA, PROVIDER_OPENROUTER
+
     row = _today_row()
     limit = ai_settings.daily_limit
     now = timezone.now()
     blocked_until = row.blocked_until if row.blocked_until and row.blocked_until > now else None
-    remaining = max(limit - row.requests, 0)
+    used, remaining, resets_at, source, note = row.requests, max(limit - row.requests, 0), next_reset(), 'site', ''
     if blocked_until and row.limit_reported:
         remaining = 0  # Google уже сказал «хватит» — значит, на сегодня всё
+
+    if ai_settings.provider == PROVIDER_OPENROUTER and ai_settings.api_key():
+        # OpenRouter сам говорит, сколько бесплатных запросов осталось (день — по UTC)
+        resets_at = next_utc_midnight()
+        try:
+            free = openai_compat.key_info(ai_settings.base_url, ai_settings.api_key()).get('free_model_daily_requests') or {}
+        except openai_compat.ApiError as e:
+            free, note = {}, f'OpenRouter did not answer: {e.message}'
+        if free.get('limit') is not None:
+            limit, used, remaining, source = free['limit'], free.get('used', 0), free.get('remaining', 0), 'service'
+        elif not note:
+            note = 'OpenRouter does not limit free requests for this key.'
+    elif ai_settings.provider == PROVIDER_LOCAL:
+        # Модель работает на этом компьютере — лимитов нет
+        resets_at, source = None, 'unlimited'
+        note = ('The model runs on this computer, so there are no limits — only its speed depends on your computer. '
+                'Presentations and picture search are off for local models.')
+    elif ai_settings.provider == PROVIDER_NVIDIA:
+        # У NVIDIA нет дневного лимита — только около 40 запросов в минуту
+        resets_at, source = None, 'unlimited'
+        note = 'NVIDIA has no daily limit for this key — only about 40 requests per minute.'
+    elif ai_settings.provider == PROVIDER_GROQ:
+        # Groq сообщает остаток в каждом ответе; запросы возвращаются постепенно в течение дня
+        resets_at = None
+        if row.limit_reported is not None and row.remaining_reported is not None:
+            limit, remaining, source = row.limit_reported, row.remaining_reported, 'service'
+            used = max(limit - remaining, 0)
+        else:
+            limit, remaining = 1000, 1000
+            note = 'Groq will report the exact numbers after the first message today.'
+
     start = today() - datetime.timedelta(days=HISTORY_DAYS - 1)
     by_day = {r.day: r for r in GeminiUsage.objects.filter(day__gte=start)}
     history = []
@@ -95,12 +147,15 @@ def summary(ai_settings):
         r = by_day.get(day)
         history.append({'day': day.isoformat(), 'requests': r.requests if r else 0})
     return {
+        'provider': ai_settings.get_provider_display(),
+        'source': source,          # 'service' — цифры от сервиса, 'site' — посчитал сайт, 'unlimited' — лимитов нет
+        'note': note,
         'model': ai_settings.model(),
         'limit': limit,
-        'used': row.requests,
+        'used': used,
         'remaining': remaining,
         'tokens': row.tokens,
-        'resets_at': next_reset().isoformat(),
+        'resets_at': resets_at.isoformat() if resets_at else None,
         'blocked_until': blocked_until.isoformat() if blocked_until else None,
         'limit_reported': row.limit_reported,
         'history': history,

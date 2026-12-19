@@ -1163,12 +1163,22 @@ async function loadUsage() {
 
   const blocked = !!u.blocked_until;
   const share = u.limit ? u.remaining / u.limit : 0;
-  const resetTime = new Date(u.resets_at).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
   const nodes = [];
 
+  const fromService = u.source === 'service';
+  if (u.source === 'unlimited') {
+    // Local AI and NVIDIA have no daily limit
+    const big = el('div', 'usage-big', '∞ ');
+    big.append(el('small', '', 'no daily limit'));
+    nodes.push(el('div', 'set-label', `${u.provider} · ${u.model}`), big,
+      el('div', 'usage-line', `Used today: ${u.used} request${u.used === 1 ? '' : 's'} · ${u.tokens.toLocaleString()} tokens`),
+      el('div', 'set-hint', u.note));
+    box.replaceChildren(...nodes);
+    return;
+  }
   const big = el('div', 'usage-big', `${u.remaining} `);
   big.append(el('small', '', `of ${u.limit} requests left today`));
-  nodes.push(el('div', 'set-label', `Gemini key · ${u.model}`), big);
+  nodes.push(el('div', 'set-label', `${u.provider} · ${u.model}`), big);
 
   const bar = el('div', 'usage-bar' + (blocked || !u.remaining ? ' out' : share < 0.25 ? ' low' : ''));
   const fill = el('div');
@@ -1177,12 +1187,19 @@ async function loadUsage() {
   nodes.push(bar);
 
   nodes.push(el('div', 'usage-line', `Used today: ${u.used} request${u.used === 1 ? '' : 's'} · ${u.tokens.toLocaleString()} tokens`));
-  nodes.push(el('div', 'usage-line', `Resets in ${inTime(u.resets_at)} (at ${resetTime} your time — midnight Pacific time)`));
+  if (u.resets_at) {
+    const resetTime = new Date(u.resets_at).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+    nodes.push(el('div', 'usage-line', `Resets in ${inTime(u.resets_at)} (at ${resetTime} your time — ` +
+      `midnight ${u.provider === 'OpenRouter' ? 'UTC' : 'Pacific time'})`));
+  } else {
+    nodes.push(el('div', 'usage-line', `${u.provider} gives requests back gradually during the day.`));
+  }
   if (blocked) {
     nodes.push(el('div', 'usage-alert',
-      `Google says the limit is reached${u.limit_reported ? ` (${u.limit_reported} per day)` : ''}. ` +
+      `${u.provider} says the limit is reached${u.limit_reported ? ` (${u.limit_reported} per day)` : ''}. ` +
       `PrinceAI will work again in about ${inTime(u.blocked_until)}.`));
   }
+  if (u.note) nodes.push(el('div', 'usage-line', u.note));
 
   // Last 7 days
   const days = el('div', 'usage-days');
@@ -1199,10 +1216,11 @@ async function loadUsage() {
   });
   nodes.push(el('div', 'set-label', 'Last 7 days'), days);
 
-  nodes.push(el('div', 'set-hint',
-    'Google doesn’t report the remaining quota, so PrinceAI counts its own requests. ' +
-    'If this key is also used somewhere else (for example your Telegram bot), the real number can be lower. ' +
-    'Change the daily limit in Django admin → PrinceAI settings.'));
+  nodes.push(el('div', 'set-hint', fromService
+    ? `The numbers above come from ${u.provider} itself. The chart shows requests made by this site.`
+    : 'This service doesn’t report the remaining quota, so PrinceAI counts its own requests. ' +
+      'If this key is also used somewhere else (for example your Telegram bot), the real number can be lower. ' +
+      'Change the daily limit in Django admin → PrinceAI settings.'));
   box.replaceChildren(...nodes);
 }
 

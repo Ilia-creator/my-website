@@ -4,6 +4,7 @@ import json
 import logging
 from concurrent.futures import ThreadPoolExecutor
 from functools import wraps
+from types import SimpleNamespace
 
 from django.contrib.auth import get_user_model
 from django.contrib.auth.decorators import login_required
@@ -20,8 +21,8 @@ from django.utils import timezone
 from django.utils.http import content_disposition_header
 from django.views.decorators.http import require_GET, require_http_methods, require_POST
 
-from . import images, presentations, usage
-from .models import Presentation, PresentationImage, PrinceAISettings
+from . import images, openai_compat, presentations, usage
+from .models import KEYLESS, OPENAI_COMPATIBLE, PROVIDER_LOCAL, Presentation, PresentationImage, PrinceAISettings
 from .prompt import SYSTEM_PROMPT
 
 logger = logging.getLogger(__name__)
@@ -199,14 +200,22 @@ def api_chat(request):
 
     ai_settings = PrinceAISettings.load()
     api_key, model_name = ai_settings.api_key(), ai_settings.model()
-    if not api_key:
+    if not api_key and ai_settings.provider not in KEYLESS:
         return event_response([text_event(
-            '⚠️ PrinceAI isn’t set up yet: add the Gemini API key in the Django admin (**PrinceAI settings**).'
+            '⚠️ PrinceAI isn’t set up yet: add the API key in the Django admin (**PrinceAI settings**).'
         )])
 
-    from google.genai import errors, types
     with_images = ai_settings.image_search_enabled
     functions = [presentations.function(with_images)] + ([SEARCH_IMAGES] if with_images else [])
+    if ai_settings.provider == PROVIDER_LOCAL:
+        # Небольшие локальные модели вызывают функции ненадёжно (пишут JSON прямо в ответ),
+        # поэтому презентации и поиск картинок для них выключены
+        functions = []
+    if ai_settings.provider in OPENAI_COMPATIBLE:
+        return event_response(compat_stream(request.user, ai_settings, messages, functions, with_images,
+                                            data.get('mode') == 'thinking'))
+
+    from google.genai import errors, types
     base = dict(
         system_instruction=SYSTEM_PROMPT,
         # 'fast' — быстрые ответы, 'thinking' — модель дольше думает над сложными задачами
@@ -269,6 +278,68 @@ def api_chat(request):
                 yield text_event('\n\n⚠️ Something went wrong. Please try again.')
 
     return event_response(stream())
+
+
+NO_FUNCTIONS_NOTE = '''
+## Not available right now
+In this setup you have no functions: you can't create presentation files and can't search for pictures.
+If the user asks for a presentation, write the slides as text (a title and short bullet points for each slide).
+If the user asks for pictures, say you can't search for pictures right now. Never write function calls or JSON instead of an answer.
+'''
+
+
+def compat_stream(user, ai_settings, raw_messages, functions, with_images, thinking):
+    """Тот же чат через OpenRouter или Groq (формат OpenAI): текст по кусочкам и вызовы функций."""
+    system = SYSTEM_PROMPT if functions else SYSTEM_PROMPT + NO_FUNCTIONS_NOTE
+    messages = openai_compat.to_messages(system, raw_messages, MAX_HISTORY, MAX_IMAGES)
+    tools = openai_compat.to_tools(functions)
+    provider, key, model = ai_settings.provider, ai_settings.api_key(), ai_settings.model()
+    effort = 'high' if thinking else 'low'
+    try:
+        for last_round in (False, True):
+            usage.count_request()
+            text, calls = [], []
+            # Во втором запросе модель только пишет короткий ответ — без новых вызовов
+            for kind, value in openai_compat.stream_chat(provider, ai_settings.base_url, key, model, messages, tools,
+                                                         'none' if last_round else 'auto', effort):
+                if kind == 'text':
+                    text.append(value)
+                    yield text_event(value)  # текст появляется постепенно
+                elif kind == 'tool_calls':
+                    calls = value
+                elif kind == 'usage':
+                    usage.add_tokens(value)
+                elif kind == 'limits':
+                    usage.record_reported(value['limit'], value['remaining'])  # Groq сообщает остаток сам
+            if not calls or last_round:
+                break
+
+            # Модель вызвала функцию: выполняем её и сообщаем модели результат
+            messages.append({'role': 'assistant', 'content': ''.join(text) or None, 'tool_calls': [
+                {'id': c['id'], 'type': 'function', 'function': {'name': c['name'], 'arguments': c['arguments']}}
+                for c in calls
+            ]})
+            for c in calls:
+                call = SimpleNamespace(name=c['name'], args=openai_compat.parse_arguments(c['arguments']))
+                yield {'type': 'status', 'label': status_label(call, with_images)}
+                result, event = run_function(user, call, with_images)
+                if event:
+                    yield event
+                messages.append({'role': 'tool', 'tool_call_id': c['id'],
+                                 'content': json.dumps(result, ensure_ascii=False)})
+    except openai_compat.ApiError as e:
+        logger.warning('%s error %s: %s', provider, e.status, e.message)
+        if e.status == 429:
+            usage.record_blocked(e.reset_at)
+            yield text_event('\n\n⚠️ PrinceAI has reached its request limit for now. Please try again later.')
+        elif e.status in (401, 403):
+            yield text_event('\n\n⚠️ The AI service rejected the API key. The admin should check PrinceAI settings.')
+        elif e.status == 402:
+            yield text_event('\n\n⚠️ The AI service account has no credits left. The admin should check it.')
+        elif e.status == 0 and provider == PROVIDER_LOCAL:
+            yield text_event('\n\n⚠️ The local AI server is not running. Start it in LM Studio (or Ollama) and try again.')
+        else:
+            yield text_event('\n\n⚠️ Something went wrong. Please try again.')
 
 
 def chunk_parts(chunk):
