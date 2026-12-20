@@ -1,3 +1,5 @@
+from html import escape
+
 from .bot_api import send_message, get_manager_chat_id
 
 STATUS_LABELS = {
@@ -8,17 +10,24 @@ STATUS_LABELS = {
 }
 
 
+def _text(value):
+    # Сообщения уходят в Telegram как HTML: имя и телефон пишет посетитель сайта, поэтому
+    # экранируем их — иначе <a href=...> в имени стал бы ссылкой в чате менеджера,
+    # а лишний < ломал бы сообщение целиком (Telegram его не отправит)
+    return escape(str(value))
+
+
 def order_text(order):
     package = order.order_package.pc_title if order.order_package else 'не указана'
     status = order.order_status.status_name if order.order_status else STATUS_LABELS['new']
     contact = order.get_order_contact_method_display() if order.order_contact_method else '—'
     return (
         f"<b>Заказ #{order.id}</b>\n"
-        f"Имя: {order.order_name}\n"
-        f"Телефон: {order.order_phone}\n"
-        f"Связаться через: {contact}\n"
-        f"Услуга: {package}\n"
-        f"Статус: {status}"
+        f"Имя: {_text(order.order_name)}\n"
+        f"Телефон: {_text(order.order_phone)}\n"
+        f"Связаться через: {_text(contact)}\n"
+        f"Услуга: {_text(package)}\n"
+        f"Статус: {_text(status)}"
     )
 
 

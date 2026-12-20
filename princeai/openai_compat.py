@@ -22,6 +22,9 @@ APP_NAME = 'PrinceAI'
 TIMEOUT = (10, 300)                 # подключение / ожидание ответа (думающие модели отвечают долго)
 MAX_TOKENS = 8192
 KEY_CACHE_SECONDS = 60
+# Пока модель молча думает (мысли в чат не идут), раз в 15 секунд шлём пустое событие «ping»:
+# иначе nginx (proxy_read_timeout, по умолчанию 60 с) решит, что сайт завис, и оборвёт ответ
+PING_SECONDS = 15
 
 PROVIDERS = {
     'openrouter': {
@@ -217,8 +220,17 @@ def _open_stream(url, key, body):
     raise ApiError(500, 'no response')
 
 
+def _lines(response):
+    """Строки потока. Обрыв связи посреди ответа превращаем в понятную ошибку, а не в падение."""
+    try:
+        yield from response.iter_lines(decode_unicode=True)
+    except requests.RequestException as e:
+        raise ApiError(0, f'the connection to the AI service broke ({e.__class__.__name__})') from e
+
+
 def stream_chat(provider, base_url, key, model, messages, tools=None, tool_choice='auto', effort=None):
-    """Отдаёт по кусочкам: ('text', str), ('tool_calls', [...]), ('usage', токены), ('limits', {...})."""
+    """Отдаёт по кусочкам: ('text', str), ('tool_calls', [...]), ('usage', токены), ('limits', {...}),
+    ('ping', None) — модель ещё думает."""
     body = {'model': model, 'messages': messages, 'stream': True, 'max_tokens': MAX_TOKENS}
     if provider in ('groq', 'nvidia'):
         body['stream_options'] = {'include_usage': True}  # число токенов в конце ответа
@@ -235,7 +247,11 @@ def stream_chat(provider, base_url, key, model, messages, tools=None, tool_choic
         if limits := limits_from_headers(response.headers):
             yield 'limits', limits
         calls = {}  # номер вызова -> {'id', 'name', 'arguments'}
-        for line in response.iter_lines(decode_unicode=True):
+        last_sent = time.monotonic()
+        for line in _lines(response):
+            if time.monotonic() - last_sent >= PING_SECONDS:
+                yield 'ping', None
+                last_sent = time.monotonic()
             if not line or line.startswith(':'):  # пустые строки и ": OPENROUTER PROCESSING"
                 continue
             if not line.startswith('data:'):
@@ -258,6 +274,7 @@ def stream_chat(provider, base_url, key, model, messages, tools=None, tool_choic
                 delta = choice.get('delta') or {}
                 if delta.get('content'):
                     yield 'text', delta['content']
+                    last_sent = time.monotonic()
                 for tc in delta.get('tool_calls') or []:
                     slot = calls.setdefault(tc.get('index', len(calls)), {'id': '', 'name': '', 'arguments': ''})
                     slot['id'] = tc.get('id') or slot['id']

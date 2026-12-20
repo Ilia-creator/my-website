@@ -1,13 +1,13 @@
-Django>=4.2,<5.0
-Pillow>=9.5
-whitenoise>=6.5
-python-dotenv>=1.0
-gunicorn>=20.1
-psycopg2-binary>=2.9
-django-debug-toolbar>=4.0
-requests>=2.31
-aiogram>=3.0.0
-pyrogram>=2.0.0
-google-genai>=1.0
-cryptography>=42
-python-pptx>=1.0
+# Django 4.2 больше не получает исправлений безопасности (поддержка закончилась в апреле 2026);
+# 5.2 — LTS с поддержкой до апреля 2028
+Django>=5.2,<6.0
+Pillow>=12.0
+whitenoise>=6.11,<7
+python-dotenv>=1.0,<2
+gunicorn>=23.0,<24
+psycopg2-binary>=2.9.10,<3
+requests>=2.32.4,<3
+aiogram>=3.31,<4
+google-genai>=2.29,<3
+cryptography>=46
+python-pptx>=1.0.2,<2

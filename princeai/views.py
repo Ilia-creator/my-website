@@ -2,6 +2,7 @@ import base64
 import binascii
 import json
 import logging
+import time
 from concurrent.futures import ThreadPoolExecutor
 from functools import wraps
 from types import SimpleNamespace
@@ -103,14 +104,17 @@ def read_json(request, limit=MAX_JSON_BODY):
 
 def rate_limited(user):
     """Считает сообщения пользователя. Возвращает текст ошибки, если лимит превышен."""
+    now = time.time()
     for seconds, limit, name in RATE_LIMITS:
         key = f'princeai:rate:{user.pk}:{seconds}'
-        cache.add(key, 0, timeout=seconds)  # окно начинается с первого сообщения
-        try:
-            count = cache.incr(key)
-        except ValueError:  # запись истекла между add и incr
-            cache.set(key, 1, timeout=seconds)
-            count = 1
+        # Окно начинается с первого сообщения. Его начало храним вместе со счётчиком: cache.incr
+        # в кэше-базе (общем для всех процессов сайта) сбрасывал бы срок записи до 5 минут
+        entry = cache.get(key)
+        start, count = entry if isinstance(entry, tuple) else (now, 0)
+        if now >= start + seconds:
+            start, count = now, 0
+        count += 1
+        cache.set(key, (start, count), timeout=int(start + seconds - now) + 1)
         if count > limit:
             return f'You’ve sent {limit} messages this {name}. Please wait a bit and try again.'
     return None
@@ -311,6 +315,8 @@ def compat_stream(user, ai_settings, raw_messages, functions, with_images, think
                     usage.add_tokens(value)
                 elif kind == 'limits':
                     usage.record_reported(value['limit'], value['remaining'])  # Groq сообщает остаток сам
+                elif kind == 'ping':
+                    yield {'type': 'ping'}  # модель ещё думает — держим соединение (чат это событие пропускает)
             if not calls or last_round:
                 break
 
@@ -565,9 +571,10 @@ def api_users(request):
 
 
 def managed_user(user_id):
-    # Админ может менять только обычных участников PrinceAI, но не других админов
+    # Админ PrinceAI может менять только обычных участников PrinceAI: не других админов и не сотрудников
+    # сайта (у сотрудника могут быть права в админке, которых нет у самого админа PrinceAI)
     user = get_object_or_404(User, pk=user_id, groups__name=GROUP_NAME)
-    return None if is_manager(user) else user
+    return None if is_manager(user) or user.is_staff or user.is_superuser else user
 
 
 @api(manager_only=True)

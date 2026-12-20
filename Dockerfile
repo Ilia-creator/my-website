@@ -15,10 +15,10 @@ RUN pip install --upgrade pip && \
     pip install --no-cache-dir -r requirements.txt
 
 COPY . .
-# Provide env vars required for collectstatic
-#ENV DJANGO_DEBUG=False
-
-RUN python manage.py collectstatic --no-input
+# collectstatic нужен ключ, но настоящий ключ в образ попадать не должен: этот действует
+# только во время одной команды и в образе не остаётся
+RUN DJANGO_SECRET_KEY=collectstatic-only-not-a-real-secret-0123456789abcdef \
+    python manage.py collectstatic --no-input
 # Stage 2: Production stage
 FROM python:3.13-slim
 

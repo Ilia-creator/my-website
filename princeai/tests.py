@@ -965,3 +965,67 @@ class DefaultProviderTests(TestCase):
         self.assertEqual((s.provider, s.model()), ('nvidia', 'nvidia/nemotron-3.5-super-vl-120b-a12b'))
         s.provider, s.model_name = 'groq', ''
         self.assertEqual(s.model(), 'openai/gpt-oss-120b')  # пустое поле — стандартная модель провайдера
+
+
+class HardeningTests(TestCase):
+    def setUp(self):
+        cache.clear()
+        self.root = User.objects.create_superuser('root', 'root@example.com', PASSWORD, phone='')
+        self.member = User.objects.create_user('member', 'member@example.com', PASSWORD, phone='')
+        self.member.groups.add(access_group())
+
+    def test_admin_cannot_change_password_of_a_staff_member(self):
+        # У сотрудника могут быть права в админке, которых нет у админа PrinceAI
+        staff = User.objects.create_user('helper', 'helper@example.com', PASSWORD, phone='', is_staff=True)
+        staff.groups.add(access_group())
+        self.client.force_login(self.root)
+        for name in ('princeai:api_user_password', 'princeai:api_user_revoke'):
+            response = self.client.post(reverse(name, args=[staff.pk]), json.dumps({'password': 'An0ther-long-pass'}),
+                                        content_type='application/json')
+            self.assertEqual(response.status_code, 403, name)
+        staff.refresh_from_db()
+        self.assertTrue(staff.check_password(PASSWORD))
+        self.assertTrue(staff.groups.filter(name=GROUP_NAME).exists())
+
+    def test_rate_limit_window_is_not_extended_by_new_messages(self):
+        from . import views
+        clock = SimpleNamespace(now=1000.0)
+        with mock.patch('princeai.views.RATE_LIMITS', ((60, 2, 'minute'),)), \
+                mock.patch('princeai.views.time', SimpleNamespace(time=lambda: clock.now)):
+            self.assertIsNone(views.rate_limited(self.member))
+            clock.now = 1030.0
+            self.assertIsNone(views.rate_limited(self.member))
+            clock.now = 1059.0
+            self.assertIn('2 messages this minute', views.rate_limited(self.member))
+            clock.now = 1061.0  # прошла минута с первого сообщения
+            self.assertIsNone(views.rate_limited(self.member))
+
+    def test_ping_keeps_the_connection_alive_while_the_model_thinks(self):
+        lines = [sse({'choices': [{'delta': {'reasoning_content': 'thinking...'}}]}),
+                 sse({'choices': [{'delta': {'content': 'Hi'}}]}), 'data: [DONE]']
+        with mock.patch('princeai.openai_compat.PING_SECONDS', 0), \
+                mock.patch('princeai.openai_compat.requests.post', return_value=sse_response(lines)):
+            events = list(openai_compat.stream_chat('nvidia', '', 'k', 'm', [{'role': 'user', 'content': 'hi'}]))
+        self.assertIn(('ping', None), events)
+        self.assertEqual([value for kind, value in events if kind == 'text'], ['Hi'])
+
+    def test_chat_passes_pings_to_the_browser(self):
+        s = PrinceAISettings.load()
+        s.provider, s.model_name = 'groq', 'openai/gpt-oss-120b'
+        s.set_api_key('gsk-test')
+        s.save()
+        self.client.force_login(self.member)
+        with mock.patch('princeai.openai_compat.stream_chat', return_value=iter([('ping', None), ('text', 'Hello')])):
+            response = self.client.post(reverse('princeai:api_chat'), json.dumps(
+                {'messages': [{'role': 'user', 'text': 'Hi'}]}), content_type='application/json')
+            events = read_events(response)
+        self.assertEqual(events, [{'type': 'ping'}, {'type': 'text', 'text': 'Hello'}])
+
+    def test_connection_broken_mid_answer_becomes_a_clear_error(self):
+        response = sse_response([])
+        response.iter_lines.side_effect = openai_compat.requests.exceptions.ChunkedEncodingError('cut')
+        with mock.patch('princeai.openai_compat.requests.post', return_value=response):
+            with self.assertRaises(openai_compat.ApiError) as error:
+                list(openai_compat.stream_chat('groq', '', 'k', 'm', [{'role': 'user', 'content': 'hi'}]))
+        self.assertEqual(error.exception.status, 0)
+        self.assertIn('connection to the AI service broke', error.exception.message)

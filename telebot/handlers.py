@@ -10,9 +10,11 @@ STATUS_ACTIONS = {
 
 def is_authorized(chat_id):
     try:
-        return str(chat_id) == get_manager_chat_id()
+        manager_chat = get_manager_chat_id()
     except Exception:
         return False
+    # Пока чат менеджера не задан в админке, команды не принимаются ни от кого
+    return bool(manager_chat) and str(chat_id) == manager_chat
 
 
 def process_update(update):
@@ -62,6 +64,9 @@ def _send_orders_list(chat_id, Order, limit=10):
 
 
 def _send_order_card(chat_id, order_id, Order):
+    if not order_id.isdigit():
+        send_message(chat_id, 'Номер заказа — это число, например /order_5')
+        return
     order = Order.objects.filter(pk=order_id).first()
     if not order:
         send_message(chat_id, f'Заказ #{order_id} не найден')
@@ -84,6 +89,9 @@ def _handle_callback(callback_query):
     try:
         _, order_id, action = data.split(':')
     except ValueError:
+        answer_callback_query(callback_id)
+        return
+    if not order_id.isdigit():
         answer_callback_query(callback_id)
         return
 
