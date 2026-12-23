@@ -30,9 +30,10 @@ LOGIN_PATHS = {'/login/', '/shop/login/', '/admin/login/'}
 
 
 def client_ip(request):
-    # Сайт работает за nginx: он кладёт настоящий IP посетителя в X-Real-IP
-    # и перезаписывает этот заголовок, если посетитель прислал свой
-    return (request.META.get('HTTP_X_REAL_IP') or request.META.get('REMOTE_ADDR') or 'unknown')[:64]
+    # Сайт работает за nginx: он дописывает настоящий IP посетителя в конец X-Forwarded-For.
+    # Всё, что левее (и X-Real-IP, если nginx его не задаёт), посетитель может подделать
+    forwarded = request.META.get('HTTP_X_FORWARDED_FOR', '').split(',')[-1].strip()
+    return (forwarded or request.META.get('REMOTE_ADDR') or 'unknown')[:64]
 
 
 class LoginThrottleMiddleware:
@@ -48,7 +49,9 @@ class LoginThrottleMiddleware:
 
         key = 'login-failures:' + client_ip(request)
         window = settings.LOGIN_FAILURE_WINDOW
-        if ratelimit.count(key, window) >= settings.LOGIN_FAILURE_LIMIT:
+        # Попытку засчитываем до проверки пароля: иначе пачка параллельных запросов
+        # успеет пройти, пока счётчик ещё не вырос
+        if ratelimit.hit(key, window) > settings.LOGIN_FAILURE_LIMIT:
             return HttpResponse(
                 f'Too many failed login attempts. Please try again in {window // 60} minutes.',
                 status=429, content_type='text/plain; charset=utf-8',
@@ -56,6 +59,6 @@ class LoginThrottleMiddleware:
 
         response = self.get_response(request)
         # Неудачный вход показывает форму ещё раз (200), удачный — перенаправляет дальше (302)
-        if response.status_code == 200:
-            ratelimit.hit(key, window)
+        if response.status_code != 200:
+            ratelimit.release(key)
         return response

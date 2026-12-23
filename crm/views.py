@@ -17,19 +17,20 @@ def thanks_page(request):
         if not request.user.is_authenticated:
             return redirect_to_login(request.path, login_url='/shop/login/')
 
-        if ratelimit.hit(f'orders:{request.user.pk}', ORDER_WINDOW) > ORDER_LIMIT:
-            return HttpResponse('Too many orders in a short time. Please try again later.',
-                                status=429, content_type='text/plain; charset=utf-8')
-
         form = OrderForm(request.POST)
         if form.is_valid():
+            # Считаем только заполненные без ошибок: опечатки не тратят лимит
+            if ratelimit.hit(f'orders:{request.user.pk}', ORDER_WINDOW) > ORDER_LIMIT:
+                return HttpResponse('Too many orders in a short time. Please try again later.',
+                                    status=429, content_type='text/plain; charset=utf-8')
+
             name = form.cleaned_data['name']
             phone = form.cleaned_data['phone']
             package_id = form.cleaned_data.get('package_id')
             contact_method = form.cleaned_data['contact_method']
 
             package = None
-            if package_id and package_id.isdigit():  # не число — просто без услуги, а не ошибка 500
+            if package_id and package_id.isdecimal() and len(package_id) < 19:  # не число — просто без услуги, а не ошибка 500
                 package = PriceCard.objects.filter(pk=package_id).first()
 
             new_status, _ = StatusCrm.objects.get_or_create(status_name='Новый')

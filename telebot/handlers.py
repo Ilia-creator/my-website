@@ -64,7 +64,7 @@ def _send_orders_list(chat_id, Order, limit=10):
 
 
 def _send_order_card(chat_id, order_id, Order):
-    if not order_id.isdigit():
+    if not (order_id.isdecimal() and len(order_id) < 19):
         send_message(chat_id, 'Номер заказа — это число, например /order_5')
         return
     order = Order.objects.filter(pk=order_id).first()
@@ -91,7 +91,7 @@ def _handle_callback(callback_query):
     except ValueError:
         answer_callback_query(callback_id)
         return
-    if not order_id.isdigit():
+    if not (order_id.isdecimal() and len(order_id) < 19):
         answer_callback_query(callback_id)
         return
 

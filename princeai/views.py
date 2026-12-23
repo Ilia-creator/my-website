@@ -2,7 +2,6 @@ import base64
 import binascii
 import json
 import logging
-import time
 from concurrent.futures import ThreadPoolExecutor
 from functools import wraps
 from types import SimpleNamespace
@@ -11,7 +10,6 @@ from django.contrib.auth import get_user_model
 from django.contrib.auth.decorators import login_required
 from django.contrib.auth.models import Group
 from django.contrib.auth.password_validation import validate_password
-from django.core.cache import cache
 from django.core.exceptions import ValidationError
 from django.core.validators import validate_email
 from django.db.models import Q
@@ -21,6 +19,8 @@ from django.urls import reverse
 from django.utils import timezone
 from django.utils.http import content_disposition_header
 from django.views.decorators.http import require_GET, require_http_methods, require_POST
+
+from mysite import ratelimit
 
 from . import images, openai_compat, presentations, usage
 from .models import KEYLESS, OPENAI_COMPATIBLE, PROVIDER_LOCAL, Presentation, PresentationImage, PrinceAISettings
@@ -104,18 +104,8 @@ def read_json(request, limit=MAX_JSON_BODY):
 
 def rate_limited(user):
     """Считает сообщения пользователя. Возвращает текст ошибки, если лимит превышен."""
-    now = time.time()
     for seconds, limit, name in RATE_LIMITS:
-        key = f'princeai:rate:{user.pk}:{seconds}'
-        # Окно начинается с первого сообщения. Его начало храним вместе со счётчиком: cache.incr
-        # в кэше-базе (общем для всех процессов сайта) сбрасывал бы срок записи до 5 минут
-        entry = cache.get(key)
-        start, count = entry if isinstance(entry, tuple) else (now, 0)
-        if now >= start + seconds:
-            start, count = now, 0
-        count += 1
-        cache.set(key, (start, count), timeout=int(start + seconds - now) + 1)
-        if count > limit:
+        if ratelimit.hit(f'princeai:rate:{user.pk}:{seconds}', seconds) > limit:
             return f'You’ve sent {limit} messages this {name}. Please wait a bit and try again.'
     return None
 
@@ -196,27 +186,37 @@ def build_contents(messages):
 def api_chat(request):
     data = read_json(request, MAX_CHAT_BODY)
     messages = data.get('messages')
-    contents = build_contents(messages if isinstance(messages, list) else [])
-    if not contents:
-        return JsonResponse({'error': 'Empty message'}, status=400)
-    if error := rate_limited(request.user):
-        return JsonResponse({'error': error}, status=429)
+    if not isinstance(messages, list):
+        messages = []
 
     ai_settings = PrinceAISettings.load()
-    api_key, model_name = ai_settings.api_key(), ai_settings.model()
-    if not api_key and ai_settings.provider not in KEYLESS:
-        return event_response([text_event(
-            '⚠️ PrinceAI isn’t set up yet: add the API key in the Django admin (**PrinceAI settings**).'
-        )])
-
     with_images = ai_settings.image_search_enabled
     functions = [presentations.function(with_images)] + ([SEARCH_IMAGES] if with_images else [])
     if ai_settings.provider == PROVIDER_LOCAL:
         # Небольшие локальные модели вызывают функции ненадёжно (пишут JSON прямо в ответ),
         # поэтому презентации и поиск картинок для них выключены
         functions = []
-    if ai_settings.provider in OPENAI_COMPATIBLE:
-        return event_response(compat_stream(request.user, ai_settings, messages, functions, with_images,
+
+    # История — только в формате того сервиса, которому она уйдёт (разбор картинок не бесплатный)
+    compat = ai_settings.provider in OPENAI_COMPATIBLE
+    if compat:
+        system = SYSTEM_PROMPT if functions else SYSTEM_PROMPT + NO_FUNCTIONS_NOTE
+        prepared = openai_compat.to_messages(system, messages, MAX_HISTORY, MAX_IMAGES)
+    else:
+        prepared = build_contents(messages)
+    if not prepared:
+        return JsonResponse({'error': 'Empty message'}, status=400)
+    if error := rate_limited(request.user):
+        return JsonResponse({'error': error}, status=429)
+
+    api_key, model_name = ai_settings.api_key(), ai_settings.model()
+    if not api_key and ai_settings.provider not in KEYLESS:
+        return event_response([text_event(
+            '⚠️ PrinceAI isn’t set up yet: add the API key in the Django admin (**PrinceAI settings**).'
+        )])
+
+    if compat:
+        return event_response(compat_stream(request.user, ai_settings, prepared, functions, with_images,
                                             data.get('mode') == 'thinking'))
 
     from google.genai import errors, types
@@ -236,7 +236,7 @@ def api_chat(request):
     )
 
     def stream():
-        history = list(contents)
+        history = list(prepared)
         try:
             for step_config in (config, reply_config):
                 model_parts, calls = [], []
@@ -279,10 +279,16 @@ def api_chat(request):
                 else:
                     yield text_event('\n\n⚠️ Too many requests right now. Please wait a minute and try again.')
             else:
-                yield text_event('\n\n⚠️ Something went wrong. Please try again.')
+                yield text_event(SOMETHING_WRONG)
+        except Exception:
+            # обрыв связи с Google и всё остальное: ответ уже идёт, поэтому пишем об ошибке прямо в чат
+            logger.exception('Gemini stream failed')
+            yield text_event(SOMETHING_WRONG)
 
     return event_response(stream())
 
+
+SOMETHING_WRONG = '\n\n⚠️ Something went wrong. Please try again.'
 
 NO_FUNCTIONS_NOTE = '''
 ## Not available right now
@@ -292,10 +298,8 @@ If the user asks for pictures, say you can't search for pictures right now. Neve
 '''
 
 
-def compat_stream(user, ai_settings, raw_messages, functions, with_images, thinking):
+def compat_stream(user, ai_settings, messages, functions, with_images, thinking):
     """Тот же чат через OpenRouter или Groq (формат OpenAI): текст по кусочкам и вызовы функций."""
-    system = SYSTEM_PROMPT if functions else SYSTEM_PROMPT + NO_FUNCTIONS_NOTE
-    messages = openai_compat.to_messages(system, raw_messages, MAX_HISTORY, MAX_IMAGES)
     tools = openai_compat.to_tools(functions)
     provider, key, model = ai_settings.provider, ai_settings.api_key(), ai_settings.model()
     effort = 'high' if thinking else 'low'
@@ -345,7 +349,10 @@ def compat_stream(user, ai_settings, raw_messages, functions, with_images, think
         elif e.status == 0 and provider == PROVIDER_LOCAL:
             yield text_event('\n\n⚠️ The local AI server is not running. Start it in LM Studio (or Ollama) and try again.')
         else:
-            yield text_event('\n\n⚠️ Something went wrong. Please try again.')
+            yield text_event(SOMETHING_WRONG)
+    except Exception:
+        logger.exception('%s stream failed', provider)
+        yield text_event(SOMETHING_WRONG)
 
 
 def chunk_parts(chunk):

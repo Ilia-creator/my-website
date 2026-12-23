@@ -10,12 +10,15 @@ from unittest import mock
 from django.conf import settings
 from django.contrib.auth import get_user_model
 from django.core.cache import cache
-from django.test import Client, SimpleTestCase, TestCase, override_settings
+from django.http import HttpResponse
+from django.test import Client, RequestFactory, SimpleTestCase, TestCase, override_settings
 from django.urls import reverse
 
 from crm.models import Order
 from game.models import PlayerProgress
 from mysite import ratelimit
+from mysite.middleware import LoginThrottleMiddleware
+from mysite.models import RateCounter
 from telebot import handlers
 from telebot.models import TeleSettings
 from telebot.orders import order_text
@@ -76,7 +79,7 @@ class LoginThrottleTests(TestCase):
         make_user()
 
     def attempt(self, path='/login/', password='wrong-password', ip='203.0.113.5', **extra):
-        return self.client.post(path, {'username': 'alice', 'password': password}, HTTP_X_REAL_IP=ip, **extra)
+        return self.client.post(path, {'username': 'alice', 'password': password}, HTTP_X_FORWARDED_FOR=ip, **extra)
 
     def test_failed_logins_block_the_ip_for_a_while(self):
         for _ in range(settings.LOGIN_FAILURE_LIMIT):
@@ -85,6 +88,28 @@ class LoginThrottleTests(TestCase):
         self.assertEqual(self.attempt(password=PASSWORD).status_code, 429)
         # Других посетителей это не касается
         self.assertEqual(self.attempt(password=PASSWORD, ip='198.51.100.7').status_code, 302)
+
+    def test_headers_sent_by_the_visitor_do_not_change_the_ip(self):
+        # nginx дописывает настоящий IP последним, остальное посетитель придумывает сам
+        def spoofed(number, password='wrong-password'):
+            return self.client.post(
+                '/login/', {'username': 'alice', 'password': password},
+                HTTP_X_FORWARDED_FOR=f'10.0.0.{number}, 203.0.113.5', HTTP_X_REAL_IP=f'10.0.1.{number}')
+
+        for number in range(settings.LOGIN_FAILURE_LIMIT):
+            spoofed(number)
+        self.assertEqual(spoofed(99, PASSWORD).status_code, 429)
+
+    def test_attempt_is_counted_before_the_password_is_checked(self):
+        seen = []
+
+        def view(request):
+            seen.append(ratelimit.count('login-failures:203.0.113.5', 900))
+            return HttpResponse(status=200)
+
+        request = RequestFactory().post('/login/', HTTP_X_FORWARDED_FOR='203.0.113.5')
+        LoginThrottleMiddleware(view)(request)
+        self.assertEqual(seen, [1])  # параллельный запрос уже видит эту попытку
 
     def test_block_ends_after_the_window(self):
         clock, patch = fake_clock(1000.0)
@@ -132,6 +157,20 @@ class RateLimitTests(TestCase):
         self.assertEqual(settings.CACHES['default']['BACKEND'], 'django.core.cache.backends.db.DatabaseCache')
         cache.set('probe', 42)
         self.assertEqual(cache.get('probe'), 42)
+
+
+    def test_finished_counters_are_removed(self):
+        clock, patch = fake_clock(1000.0)
+        with patch:
+            ratelimit.hit('old', 60)
+            clock.now = 2000.0
+            ratelimit.hit('new', 60)
+        self.assertEqual(list(RateCounter.objects.values_list('key', flat=True)), ['new'])
+
+    def test_clearing_the_cache_does_not_reset_limits(self):
+        ratelimit.hit('k', 60)
+        cache.clear()
+        self.assertEqual(ratelimit.count('k', 60), 1)
 
 
 class TelegramTests(TestCase):
@@ -185,6 +224,12 @@ class TelegramTests(TestCase):
         self.settings_row()
         with mock.patch('telebot.handlers.send_message') as send:
             handlers.process_update({'message': {'chat': {'id': 555}, 'text': '/order_abc'}})
+        self.assertIn('число', send.call_args.args[1])
+
+    def test_unicode_digits_are_not_an_order_number(self):
+        self.settings_row()
+        with mock.patch('telebot.handlers.send_message') as send:
+            handlers.process_update({'message': {'chat': {'id': 555}, 'text': '/order_\u00b2'}})
         self.assertIn('число', send.call_args.args[1])
 
     def test_requests_to_telegram_have_a_timeout(self):
@@ -243,6 +288,18 @@ class OrderTests(TestCase):
     def test_package_that_is_not_a_number_is_not_an_error(self):
         self.assertEqual(self.order(package_id='abc').status_code, 200)
         self.assertIsNone(Order.objects.get().order_package)
+
+    def test_unicode_digits_are_not_a_package(self):
+        for bad in ('\u00b2', '9' * 30):
+            self.assertEqual(self.order(package_id=bad).status_code, 200, bad)
+
+    def test_forms_with_mistakes_do_not_use_up_the_limit(self):
+        from crm.views import ORDER_LIMIT
+        for _ in range(ORDER_LIMIT + 1):
+            self.order(phone='')
+        self.assertEqual(Order.objects.count(), 0)
+        self.order()
+        self.assertEqual(Order.objects.count(), 1)
 
     def test_too_many_orders_in_an_hour_are_refused(self):
         from crm.views import ORDER_LIMIT

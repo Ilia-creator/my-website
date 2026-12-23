@@ -987,11 +987,38 @@ class HardeningTests(TestCase):
         self.assertTrue(staff.check_password(PASSWORD))
         self.assertTrue(staff.groups.filter(name=GROUP_NAME).exists())
 
+    def test_unexpected_answers_from_the_service_are_reported_not_crashed(self):
+        def answer(status, body=None):
+            json_method = mock.Mock(return_value=body) if body is not None else mock.Mock(side_effect=ValueError)
+            return mock.Mock(status_code=status, reason='Nope', headers={}, json=json_method)
+
+        for response in (answer(200), answer(200, ['x']), answer(200, {'data': 'x'}),
+                         answer(404, {'error': 'model not found'}), answer(500, ['x'])):
+            openai_compat._key_cache.clear()
+            with mock.patch('princeai.openai_compat.requests.get', return_value=response):
+                with self.assertRaises(openai_compat.ApiError):
+                    openai_compat.key_info('', 'k', use_cache=False)
+                for provider in ('openrouter', 'local'):
+                    error, _, _ = openai_compat.check(provider, '', 'k', 'm')
+                    self.assertTrue(error)
+
+    def test_network_error_from_gemini_is_shown_in_the_chat(self):
+        ai_settings = PrinceAISettings.load()
+        ai_settings.provider = 'gemini'
+        ai_settings.set_api_key('test-key')
+        ai_settings.save()
+        self.client.force_login(self.member)
+        with mock.patch('princeai.views.gemini', side_effect=ConnectionError('boom')), \
+                self.assertLogs('princeai.views', 'ERROR'):
+            response = self.client.post(reverse('princeai:api_chat'), json.dumps(
+                {'messages': [{'role': 'user', 'text': 'Hi'}]}), content_type='application/json')
+            self.assertIn('Something went wrong', answer_text(response))
+
     def test_rate_limit_window_is_not_extended_by_new_messages(self):
         from . import views
         clock = SimpleNamespace(now=1000.0)
         with mock.patch('princeai.views.RATE_LIMITS', ((60, 2, 'minute'),)), \
-                mock.patch('princeai.views.time', SimpleNamespace(time=lambda: clock.now)):
+                mock.patch('mysite.ratelimit.time', SimpleNamespace(time=lambda: clock.now)):
             self.assertIsNone(views.rate_limited(self.member))
             clock.now = 1030.0
             self.assertIsNone(views.rate_limited(self.member))

@@ -108,10 +108,13 @@ def _seconds(text):
 
 def _error_from(response):
     try:
-        error = response.json().get('error') or {}
-        message = error.get('message') or response.reason
+        body = response.json()
     except ValueError:
-        message = response.reason or f'HTTP {response.status_code}'
+        body = None
+    error = body.get('error') if isinstance(body, dict) else None
+    if isinstance(error, dict):
+        error = error.get('message')
+    message = error or response.reason or f'HTTP {response.status_code}'  # у Ollama error — просто строка
     reset_at = None
     reset = response.headers.get('X-RateLimit-Reset')  # OpenRouter: миллисекунды с 1970 года
     if reset and str(reset).isdigit():
@@ -119,6 +122,18 @@ def _error_from(response):
     elif seconds := _seconds(response.headers.get('retry-after')):  # Groq: через сколько секунд
         reset_at = datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(seconds=seconds)
     return ApiError(response.status_code, str(message), reset_at)
+
+
+def _data_from(response, kind, name):
+    """Поле data из ответа 200. Чужой сервер может прислать HTML или что угодно — это тоже ApiError."""
+    try:
+        body = response.json()
+    except ValueError:
+        body = None
+    data = (body.get('data') or kind()) if isinstance(body, dict) else None
+    if not isinstance(data, kind):
+        raise ApiError(502, f'{name} sent an unexpected answer — check the base URL')
+    return data
 
 
 def limits_from_headers(headers):
@@ -263,8 +278,12 @@ def stream_chat(provider, base_url, key, model, messages, tools=None, tool_choic
                 chunk = json.loads(payload)
             except ValueError:
                 continue
+            if not isinstance(chunk, dict):
+                continue
             if chunk.get('error'):  # ошибка посреди ответа приходит отдельным куском
                 error = chunk['error']
+                if not isinstance(error, dict):
+                    error = {'message': error}
                 code = str(error.get('code', ''))
                 raise ApiError(int(code) if code.isdigit() else 500, str(error.get('message') or 'error'))
             usage = chunk.get('usage') or (chunk.get('x_groq') or {}).get('usage')
@@ -310,7 +329,7 @@ def key_info(base_url, key, use_cache=True):
         raise ApiError(0, f'could not reach OpenRouter ({e.__class__.__name__})') from e
     if response.status_code != 200:
         raise _error_from(response)
-    data = response.json().get('data') or {}
+    data = _data_from(response, dict, 'OpenRouter')
     if len(_key_cache) > 20:
         _key_cache.clear()
     _key_cache[(url, key)] = (time.monotonic(), data)
@@ -326,7 +345,8 @@ def _models(provider, base_url, key):
         raise ApiError(0, f'could not reach {PROVIDERS[provider]["name"]} ({e.__class__.__name__})') from e
     if response.status_code != 200:
         raise _error_from(response)
-    return response.json().get('data') or []
+    models = _data_from(response, list, PROVIDERS[provider]['name'])
+    return [m for m in models if isinstance(m, dict)]
 
 
 def check(provider, base_url, key, model):
