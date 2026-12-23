@@ -5,6 +5,7 @@ from cms.models import CmsSlider
 from price.models import PriceCard, PriceTable
 from crm.forms import OrderForm
 from users.forms import LoginForm, RegisterForm
+from users.views_users import _safe_next
 
 
 def home(request):
@@ -75,8 +76,7 @@ def shop_login(request):
         form = LoginForm(data=request.POST)
         if form.is_valid():
             login(request, form.get_user())
-            next_url = request.POST.get('next') or '/shop/'
-            return redirect(next_url)
+            return redirect(_safe_next(request, default='/shop/'))  # только на страницы этого сайта
     else:
         form = LoginForm()
     return render(request, 'shop_login.html', {'form': form})
@@ -90,8 +90,7 @@ def shop_register(request):
         if form.is_valid():
             user = form.save()
             login(request, user)
-            next_url = request.POST.get('next') or '/shop/'
-            return redirect(next_url)
+            return redirect(_safe_next(request, default='/shop/'))  # только на страницы этого сайта
     else:
         form = RegisterForm()
     return render(request, 'shop_register.html', {'form': form})

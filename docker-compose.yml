@@ -32,13 +32,18 @@ services:
       - "443:443"
 
   db:
+    # ВНИМАНИЕ: postgres:latest — это каждый раз новая версия. Старые данные новая основная версия
+    # не откроет (например, с 18-й изменился путь к данным). Закрепите версию, которая стоит
+    # на сервере: docker exec website-db psql -U admin -c "SHOW server_version;" -> например postgres:17
     image: postgres:latest
     restart: unless-stopped
     container_name: website-db
+    # Те же значения, что у Django (из .env). Пароль применяется только при первом создании базы:
+    # чтобы сменить пароль у готовой базы, см. DEPLOY.md
     environment:
-      POSTGRES_USER: admin
-      POSTGRES_PASSWORD: secret
-      POSTGRES_DB: my_website_db
+      POSTGRES_USER: ${DJANGO_DB_USER:-admin}
+      POSTGRES_PASSWORD: ${DJANGO_DB_PASSWORD:-secret}
+      POSTGRES_DB: ${DJANGO_DB_NAME:-my_website_db}
     volumes:
       - website-db:/var/lib/postgresql/data
 

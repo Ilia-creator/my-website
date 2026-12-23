@@ -14,9 +14,19 @@ if not os.path.exists('/.dockerenv'):
 load_dotenv(BASE_DIR / '.env')
 
 # ── Security ──────────────────────────────────────────────────────────────────
-SECRET_KEY = os.getenv('DJANGO_SECRET_KEY', 'django-local-dev-secret-change-me')
+DEV_SECRET_KEY = 'django-local-dev-secret-change-me'
+SECRET_KEY = os.getenv('DJANGO_SECRET_KEY', DEV_SECRET_KEY)
 
 DEBUG = os.getenv('DJANGO_DEBUG', 'False').strip().lower() in ('true', '1', 'yes')
+
+# Без настоящего ключа сайт в продакшене не запустится. Ключ из кода виден всем: с ним можно
+# подделать вход (в том числе в админку), а PrinceAI — расшифровать сохранённые API-ключи.
+if not DEBUG and (SECRET_KEY == DEV_SECRET_KEY or len(SECRET_KEY) < 32):
+    from django.core.exceptions import ImproperlyConfigured
+    raise ImproperlyConfigured(
+        'DJANGO_SECRET_KEY is missing or too short. Put a random key of 50+ characters into .env '
+        '(or the server environment), e.g. from: python -c "import secrets; print(secrets.token_urlsafe(50))"'
+    )
 
 ALLOWED_HOSTS = [h.strip() for h in os.getenv('DJANGO_ALLOWED_HOSTS', 'localhost').split(';') if h.strip()]
 
@@ -36,6 +46,8 @@ INSTALLED_APPS = [
     'price',
     'crm',
     'telebot',
+    'princeai',
+    'mysite',  # только ради модели счётчиков (mysite/ratelimit.py)
 ]
 
 MIDDLEWARE = [
@@ -48,6 +60,7 @@ MIDDLEWARE = [
     'django.contrib.messages.middleware.MessageMiddleware',
     'django.middleware.clickjacking.XFrameOptionsMiddleware',
     'mysite.middleware.AdminSubdomainMiddleware',
+    'mysite.middleware.LoginThrottleMiddleware',
 ]
 
 ROOT_URLCONF = 'mysite.urls'
@@ -104,7 +117,11 @@ USE_TZ = True
 STATIC_URL = '/static/'
 STATICFILES_DIRS = [BASE_DIR / 'static']
 STATIC_ROOT = BASE_DIR / 'static_collected'
-STATICFILES_STORAGE = 'whitenoise.storage.CompressedStaticFilesStorage'
+# STATICFILES_STORAGE убран в Django 5.1 — теперь хранилища задаются через STORAGES
+STORAGES = {
+    'default': {'BACKEND': 'django.core.files.storage.FileSystemStorage'},
+    'staticfiles': {'BACKEND': 'whitenoise.storage.CompressedStaticFilesStorage'},
+}
 
 MEDIA_URL = '/media/'
 MEDIA_ROOT = BASE_DIR / 'media'
@@ -136,6 +153,26 @@ else:
     SECURE_SSL_REDIRECT = False
     SESSION_COOKIE_SECURE = False
     CSRF_COOKIE_SECURE = False
+
+# nginx сам перенаправляет весь http:// на https:// (см. nginx.conf), поэтому Django этого не делает
+SILENCED_SYSTEM_CHECKS = ['security.W008']
+
+# ── Cache ─────────────────────────────────────────────────────────────────────
+# Кэш в базе — общий для всех процессов gunicorn (кэш в памяти у каждого процесса был бы свой).
+# Лимиты сообщений PrinceAI, заказов и попыток входа кэш не использует: см. mysite/ratelimit.py.
+# Таблицу создаёт миграция princeai/0007_cache_table (или `manage.py createcachetable`).
+CACHES = {
+    'default': {
+        'BACKEND': 'django.core.cache.backends.db.DatabaseCache',
+        'LOCATION': 'django_cache',
+        'OPTIONS': {'MAX_ENTRIES': 5000},
+    }
+}
+
+# ── Brute-force protection ────────────────────────────────────────────────────
+# После 10 неудачных входов с одного IP вход с него закрыт на 15 минут (сайт, магазин и админка)
+LOGIN_FAILURE_LIMIT = 10
+LOGIN_FAILURE_WINDOW = 15 * 60
 
 # ── Misc ──────────────────────────────────────────────────────────────────────
 DEFAULT_AUTO_FIELD = 'django.db.models.BigAutoField'

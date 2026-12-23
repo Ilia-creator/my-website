@@ -5,8 +5,59 @@ on:
     branches:
       - master
 
+# Только чтение кода: этому workflow больше ничего не нужно
+permissions:
+  contents: read
+
 jobs:
+  # Сначала проверки: если что-то сломано, образ не соберётся и сайт не обновится
+  test:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_USER: ci
+          POSTGRES_PASSWORD: ci
+          POSTGRES_DB: ci
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U ci"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      # Только для проверок в CI, настоящие ключи сюда не нужны
+      DJANGO_SECRET_KEY: ci-only-secret-key-not-used-anywhere-else-0123456789
+      DJANGO_DB_HOST: localhost
+      DJANGO_DB_NAME: ci
+      DJANGO_DB_USER: ci
+      DJANGO_DB_PASSWORD: ci
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+          cache: pip
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      - name: Django security checks
+        run: python manage.py check --deploy --fail-level WARNING
+
+      - name: Migrations are up to date
+        run: python manage.py makemigrations --check --dry-run
+
+      - name: Tests
+        run: python manage.py test
+
   build-and-push:
+    needs: test
     runs-on: ubuntu-latest
     steps:
       - name: Checkout code
@@ -25,4 +76,7 @@ jobs:
         run: docker push steveshuba/my-site-app:latest
 
       - name: Trigger Portainer redeploy
-        run: curl -X POST "${{ secrets.PORTAINER_WEBHOOK_URL }}"
+        env:
+          PORTAINER_WEBHOOK_URL: ${{ secrets.PORTAINER_WEBHOOK_URL }}
+        # -f: если Portainer ответит ошибкой, шаг упадёт, а не «пройдёт» молча
+        run: curl -fsS -X POST "$PORTAINER_WEBHOOK_URL"
